@@ -25,6 +25,7 @@ run() { "$BIN" "$@"; }
 echo "== basics =="
 OUT=$(run --version 2>&1); check "version mentions NanoVM" "echo \"\$OUT\" | grep -q NanoVM"
 OUT=$(run --help 2>&1);    check "help lists commands" "echo \"\$OUT\" | grep -q 'snapshot create' && echo \"\$OUT\" | grep -q 'proxy'"
+check "help lists wipe + uninstall" "echo \"\$OUT\" | grep -q 'wipe --all' && echo \"\$OUT\" | grep -q 'uninstall'"
 OUT=$(run doctor 2>&1);    check "doctor runs" "echo \"\$OUT\" | grep -qi firecracker"
 OUT=$(run completion bash 2>&1); check "bash completion" "echo \"\$OUT\" | grep -q _nanovm"
 
@@ -49,6 +50,55 @@ check "run --dry-run prints Firecracker plan" "echo \"\$OUT\" | grep -q Instance
 OUT=$(run start test1 --dry-run 2>&1); check "start --dry-run" "echo \"\$OUT\" | grep -q /machine-config"
 OUT=$(run clone test1 test2 2>&1); check "clone" "echo \"\$OUT\" | grep -q Cloned"
 OUT=$(run rm test2 2>&1); check "rm cloned VM" "echo \"\$OUT\" | grep -q Removed"
+echo "== permanence: per-VM kernel copies, image independence, stale pidfiles =="
+check "VM has its OWN kernel copy (not just the image's)" "[ -f '$NANOVM_HOME/vms/test1/vmlinux' ] && grep -q '^kernel=vmlinux' '$NANOVM_HOME/vms/test1/vm.conf'"
+run preset init "$TMP/work/permimg" --name permimg >/dev/null 2>&1
+head -c 1048576 /dev/zero > "$TMP/work/permimg/vmlinux"
+head -c 1048576 /dev/zero > "$TMP/work/permimg/rootfs.ext4"
+OUT=$(run import "$TMP/work/permimg" >/dev/null 2>&1)
+OUT=$(run create --name permvm permimg 2>&1)
+OUT=$(run preset rm permimg 2>&1)
+check "deleting the source image leaves the VM intact+runnable files" "[ -f '$NANOVM_HOME/vms/permvm/vmlinux' ] && [ -f '$NANOVM_HOME/vms/permvm/rootfs.ext4' ] && [ -f '$NANOVM_HOME/vms/permvm/vm.conf' ]"
+OUT=$(run inspect permvm 2>&1); check "permvm inspect works after image rm" "echo \"\$OUT\" | grep -q 'image=permimg'"
+OUT=$(run create --name badnet --net bogus myimg 2>&1); rc=$?
+check "create --net bogus rejected (post-opts validation)" "[ $rc -ne 0 ] && [ ! -d '$NANOVM_HOME/vms/badnet' ]"
+OUT=$(run create --name badcpu --cpus 9999 myimg 2>&1); rc=$?
+check "create --cpus 9999 rejected" "[ $rc -ne 0 ] && [ ! -d '$NANOVM_HOME/vms/badcpu' ]"
+OUT=$(run run myimg apt-get-update 2>&1); rc=$?
+check "run with trailing guest command rejected loudly (no exec yet)" "[ $rc -ne 0 ] && echo \"\$OUT\" | grep -qi 'unexpected argument'"
+OUT=$(run cp test1 whatever 2>&1); rc=$?
+check "cp no longer aliases whole-VM clone" "[ $rc -ne 0 ] && echo \"\$OUT\" | grep -q 'share push|pull'"
+# Stale pidfile (simulated host reboot): recycled pid must be treated
+# as stopped and must NEVER be signalled by stop.
+OUT=$(run create --name stalevm myimg >/dev/null 2>&1)
+sleep 30 & SLEEPPID=$!
+printf '%s\n' "$SLEEPPID" > "$NANOVM_HOME/vms/stalevm/fc.pid"
+: > "$NANOVM_HOME/vms/stalevm/fc.sock"
+OUT=$(run ps -a 2>&1); check "stale/recycled pidfile shows stopped, not running" "echo \"\$OUT\" | grep -q 'stalevm.*stopped'"
+OUT=$(run stop stalevm 2>&1)
+check "stop does not kill the recycled-pid process" "kill -0 $SLEEPPID 2>/dev/null"
+kill "$SLEEPPID" 2>/dev/null; wait "$SLEEPPID" 2>/dev/null
+OUT=$(run rm stalevm 2>&1); check "stalevm removable" "echo \"\$OUT\" | grep -q Removed"
+
+echo "== wipe: secure erase one VM / rm --wipe / snapshot fork + traversal =="
+OUT=$(run create --name wipevm myimg >/dev/null 2>&1)
+echo "SECRET_MARKER" > "$NANOVM_HOME/vms/wipevm/serial.log"
+OUT=$(run rm --wipe wipevm 2>&1); rc=$?
+check "rm --wipe erases the VM dir" "[ $rc -eq 0 ] && [ ! -e '$NANOVM_HOME/vms/wipevm' ]"
+OUT=$(run create --name wipe2 myimg >/dev/null 2>&1)
+OUT=$(run wipe wipe2 2>&1); rc=$?
+check "wipe <vm> erases the VM dir" "[ $rc -eq 0 ] && [ ! -e '$NANOVM_HOME/vms/wipe2' ]"
+mkdir -p "$NANOVM_HOME/vms/test1/snapshots/fakesnap"
+cp "$NANOVM_HOME/vms/test1/rootfs.ext4" "$NANOVM_HOME/vms/test1/snapshots/fakesnap/rootfs.ext4"
+cp "$NANOVM_HOME/vms/test1/vm.conf" "$NANOVM_HOME/vms/test1/snapshots/fakesnap/vm.conf"
+: > "$NANOVM_HOME/vms/test1/snapshots/fakesnap/snapshot"; : > "$NANOVM_HOME/vms/test1/snapshots/fakesnap/mem"
+OUT=$(run snapshot fork test1 fakesnap forked1 2>&1); rc=$?
+check "snapshot fork creates stopped VM from snapshot disk" "[ $rc -eq 0 ] && [ -f '$NANOVM_HOME/vms/forked1/rootfs.ext4' ] && [ -f '$NANOVM_HOME/vms/forked1/vmlinux' ]"
+OUT=$(run snapshot rm test1 ../.. 2>&1); rc=$?
+check "snapshot rm ../.. traversal refused, VM intact" "[ $rc -ne 0 ] && [ -d '$NANOVM_HOME/vms/test1' ]"
+OUT=$(run snapshot rm test1 fakesnap 2>&1); rc=$?
+check "snapshot rm erases the snapshot" "[ $rc -eq 0 ] && [ ! -e '$NANOVM_HOME/vms/test1/snapshots/fakesnap' ]"
+
 OUT=$(run snapshot ls test1 2>&1); check "snapshot ls (none)" "echo \"\$OUT\" | grep -qi 'No snapshots'"
 OUT=$(run preset export myimg "$TMP/work/exported" 2>&1); check "preset export (share)" "[ -f '$TMP/work/exported/preset.conf' ]"
 OUT=$(run import "$TMP/work/exported" --name myimg-copy 2>&1); check "re-import exported as other name" "echo \"\$OUT\" | grep -q myimg-copy"
@@ -73,6 +123,14 @@ cat > "$TMP/upstream.py" <<'PY'
 import http.server, sys
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        # Record what the upstream REALLY received (the proxy must swap
+        # fake->real here), while the echoed body lets us verify the
+        # proxy filters the real token back out of the response.
+        try:
+            with open(sys.argv[2], "w") as fh:
+                fh.write(self.headers.get("Authorization") or "")
+        except Exception:
+            pass
         body = ("auth=" + (self.headers.get("Authorization") or "")).encode()
         self.send_response(200); self.send_header("Content-Type","text/plain")
         self.send_header("Content-Length", str(len(body))); self.end_headers()
@@ -80,7 +138,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
-python3 "$TMP/upstream.py" "$UPORT" & UPID=$!
+python3 "$TMP/upstream.py" "$UPORT" "$TMP/upstream_auth.txt" & UPID=$!
 # Launch $BIN directly (not via the run() function) so $! is the proxy pid and kill works.
 "$BIN" proxy --foreground --listen "127.0.0.1:$PPORT" >"$TMP/proxy.out" 2>"$TMP/proxy.log" & PROXYPID=$!
 # Wait for BOTH servers by raw TCP connect only. (An HTTP request to the
@@ -98,8 +156,9 @@ done
 # for loopback targets. Clear proxy-related env for the test curls only.
 unset no_proxy NO_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY
 OUT=$(curl -s --max-time 5 --noproxy "" -x "http://127.0.0.1:$PPORT" "http://127.0.0.1:$UPORT/" -H "Authorization: Bearer FAKE_TOKEN_FOR_TEST")
-check "proxy swaps fake token for real (upstream sees real)" "echo \"\$OUT\" | grep -q REAL_SECRET_123"
-check "upstream never saw the fake token" "! echo \"\$OUT\" | grep -q FAKE_TOKEN_FOR_TEST"
+check "proxy swaps fake token for real (upstream received real)" "grep -q REAL_SECRET_123 '$TMP/upstream_auth.txt'"
+check "upstream never saw the fake token" "! grep -q FAKE_TOKEN_FOR_TEST '$TMP/upstream_auth.txt'"
+check "echoed response does not leak the real token back (reverse-filtered to fake)" "echo \"\$OUT\" | grep -q FAKE_TOKEN_FOR_TEST && ! echo \"\$OUT\" | grep -q REAL_SECRET_123"
 check "real token never written to proxy log" "! grep -q REAL_SECRET_123 '$TMP/proxy.log'"
 OUT=$(curl -s --max-time 5 --noproxy "" -w '\n%{http_code}' -x "http://127.0.0.1:$PPORT" "http://blocked.example/" 2>/dev/null)
 check "proxy denies blocked domain (403)" "echo \"\$OUT\" | grep -q 403"
@@ -109,11 +168,27 @@ OUT=$(run proxy test blocked.example 2>&1); rc=$?
 check "proxy test: denied host verdict" "echo \"\$OUT\" | grep -q '^deny' && [ $rc -ne 0 ]"
 OUT=$(run proxy status 2>&1)
 check "proxy status shows policy without leaking secrets" "echo \"\$OUT\" | grep -q 'token substitution' && ! echo \"\$OUT\" | grep -q REAL_SECRET_123"
+OUT=$(python3 - "$PPORT" "$UPORT" <<'PYEOF'
+import socket, sys
+def conn(port):
+    s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5)
+    s.sendall(f"CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+    data = s.recv(4096).decode(errors="replace")
+    s.close()
+    parts = data.split(" ")
+    return parts[1] if len(parts) > 1 else "?"
+print(conn(sys.argv[2]))
+print(conn(443))
+PYEOF
+)
+C1=$(printf '%s\n' "$OUT" | sed -n 1p); C2=$(printf '%s\n' "$OUT" | sed -n 2p)
+check "CONNECT to non-443 port denied by connect_ports policy (403)" "[ \"$C1\" = 403 ]"
+check "CONNECT to port 443 passes policy (not 403; upstream may 502)" "[ \"$C2\" != 403 ] && [ -n \"$C2\" ]"
 kill "$PROXYPID" "$UPID" 2>/dev/null; wait "$PROXYPID" 2>/dev/null; wait "$UPID" 2>/dev/null
 
 echo "== proxy vsock-UDS mode (guest-initiated vsock lands here as a plain stream) =="
 UPORT2=$(freep)
-python3 "$TMP/upstream.py" "$UPORT2" & UPID2=$!
+python3 "$TMP/upstream.py" "$UPORT2" "$TMP/upstream_auth2.txt" & UPID2=$!
 "$BIN" proxy --uds "$TMP/v.sock_3128" >"$TMP/proxy-uds.out" 2>"$TMP/proxy-uds.log" & PROXYPID2=$!
 for i in $(seq 1 50); do
   [ -S "$TMP/v.sock_3128" ] && python3 -c "import socket,sys; s=socket.socket(); s.settimeout(0.2); sys.exit(0 if s.connect_ex(('127.0.0.1', $UPORT2))==0 else 1)" && break
@@ -134,7 +209,8 @@ while True:
 print(data.decode(errors="replace"))
 PYEOF
 )
-check "vsock-UDS proxy swaps fake token for real" "echo \"\$OUT\" | grep -q REAL_SECRET_123"
+check "vsock-UDS proxy swaps fake token for real (upstream received it)" "grep -q REAL_SECRET_123 '$TMP/upstream_auth2.txt'"
+check "vsock-UDS response does not echo the real token back" "! echo \"\$OUT\" | grep -q REAL_SECRET_123"
 kill "$PROXYPID2" "$UPID2" 2>/dev/null; wait "$PROXYPID2" 2>/dev/null; wait "$UPID2" 2>/dev/null
 
 echo "== share: graceful errors (live vsock transfer is tested manually) =="
@@ -148,6 +224,24 @@ echo "== TUI smoke (pty, press q) =="
 printf 'q' > "$TMP/tui-in"
 OUT=$(cd "$ROOT" && NANOVM_HOME="$NANOVM_HOME" NANOVM_CONFIG="$NANOVM_CONFIG" timeout 8 script -qec "$BIN tui" "$TMP/tui-typescript" < "$TMP/tui-in" 2>&1 || true)
 check "tui renders dashboard and quits on q" "grep -aq NanoVM '$TMP/tui-typescript' 2>/dev/null || echo \"\$OUT\" | grep -aq NanoVM"
+
+echo "== uninstall + erase-all (binaries vs data are separate) =="
+OUT=$(run wipe --all </dev/null 2>&1); rc=$?
+check "wipe --all without --yes refuses (non-interactive)" "[ $rc -ne 0 ] && [ -f '$NANOVM_HOME/vms/test1/vm.conf' ]"
+OUT=$(make -C "$ROOT" -n uninstall PREFIX="$TMP/pfx" DESTDIR="$TMP/stage" 2>&1)
+check "make uninstall target exists and is DESTDIR/PREFIX aware" "echo \"\$OUT\" | grep -q \"$TMP/stage$TMP/pfx/bin/nanovm\""
+make -C "$ROOT" install PREFIX="$TMP/pfx" >/dev/null 2>&1
+check "make install puts binaries in prefix" "[ -x '$TMP/pfx/bin/nanovm' ] && [ -x '$TMP/pfx/bin/nanovm-bridge' ]"
+make -C "$ROOT" uninstall PREFIX="$TMP/pfx" >/dev/null 2>&1
+check "make uninstall removes binaries but KEEPS data" "[ ! -e '$TMP/pfx/bin/nanovm' ] && [ -f '$NANOVM_HOME/vms/test1/vm.conf' ]"
+OUT=$(sh "$ROOT/scripts/uninstall.sh" --prefix "$TMP/pfx" --dry-run 2>&1); rc=$?
+check "scripts/uninstall.sh --dry-run describes removal, removes nothing" "[ $rc -eq 0 ] && echo \"\$OUT\" | grep -q 'dry-run' && [ -f '$NANOVM_HOME/vms/test1/vm.conf' ]"
+mkdir -p "$TMP/bin"
+cp "$BIN" "$TMP/bin/nanovm"; : > "$TMP/bin/nanovm-bridge"; : > "$TMP/bin/nanovm-share"; chmod +x "$TMP/bin/nanovm-bridge" "$TMP/bin/nanovm-share"
+OUT=$("$TMP/bin/nanovm" uninstall --yes </dev/null 2>&1); rc=$?
+check "installed-layout nanovm uninstall removes itself+agents, keeps data" "[ $rc -eq 0 ] && [ ! -e '$TMP/bin/nanovm' ] && [ ! -e '$TMP/bin/nanovm-bridge' ] && [ -f '$NANOVM_HOME/vms/test1/vm.conf' ]"
+OUT=$(run wipe --all --yes </dev/null 2>&1); rc=$?
+check "wipe --all --yes erases VMs, images and config/secrets" "[ $rc -eq 0 ] && [ ! -e '$NANOVM_HOME/vms/test1' ] && [ ! -e '$NANOVM_HOME/images/myimg' ] && [ ! -e '$NANOVM_CONFIG/secrets.conf' ]"
 
 echo
 echo "passed: $PASS  failed: $FAIL"

@@ -43,7 +43,11 @@ int nv_config_validate(const NvConfig *c, const char *bundle_dir, int require_fi
 int nv_preset_init(const char *folder, const char *name);      /* scaffold a bundle */
 int nv_preset_import(const char *srcdir, const char *name_override, int allow_missing);
 int nv_preset_export(const char *name, const char *destdir);
-int nv_preset_remove(const char *name);
+/* wipe=1 secure-erases the image files instead of a plain unlink.
+ * Either way, VMs created from the image keep their own copies and
+ * remain runnable (their kernel/initrd are localized first). */
+int nv_preset_remove(const char *name, int wipe);
+int nv_preset_list_names(char ***names_out); /* caller frees strings + array */
 int nv_preset_list(void);
 int nv_preset_show(const char *name);
 

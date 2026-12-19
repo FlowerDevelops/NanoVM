@@ -18,7 +18,7 @@ nanovm run -i --name demo ubuntu-fc     # boots in well under a second
 Verified end-to-end on this machine: Firecracker 1.12.1 + NanoVM booting
 Ubuntu 22.04 (Firecracker CI kernel + ext4 rootfs) to a serial root shell,
 interactive console commands, snapshot → stop → in-place restore → resumed VM,
-clone, and the proxy token-swap test in `tests/run_tests.sh` (25/25 checks).
+clone, and the proxy token-swap test in `tests/run_tests.sh` (59 checks).
 
 ## Design
 
@@ -59,24 +59,42 @@ clone, and the proxy token-swap test in `tests/run_tests.sh` (25/25 checks).
 
 ## Quickstart
 
+Prerequisites: a Linux host with hardware virtualization (or nested KVM),
+a C compiler + `make`, `curl` or `wget`, `tar`, and `debugfs` (e2fsprogs —
+needed for `net=vsock` and the apt fix below). Get the code and enter it:
+`git clone <repo> && cd NanoVM`. Firecracker needs `/dev/kvm` readable +
+writable: if permission is denied, `sudo usermod -aG kvm $USER`, log out/in,
+and make sure VT-x/AMD-V is enabled in firmware. Do **not** run `nanovm`
+itself under `sudo` — everything lives under your `$HOME` (a root-run VM is
+invisible to your normal user). `sudo` is only used for tap networking.
+
 ```sh
 make
 scripts/install-firecracker.sh  # Firecracker is a separate binary (not bundled):
                                 # downloads the official release to ~/.local/bin
-./nanovm doctor                 # check firecracker + /dev/kvm
+./nanovm doctor                 # must say firecracker [OK] + /dev/kvm OK (exit 1 otherwise)
 
 # A verified-bootable image (Firecracker CI kernel + Ubuntu ext4 rootfs):
 scripts/make-ubuntu-fc.sh presets/ubuntu-fc
 ./nanovm import presets/ubuntu-fc
 
-./nanovm run -i --name demo ubuntu-fc     # interactive serial console; Ctrl-C stops
-# …or detached:
-./nanovm run --name demo ubuntu-fc
+./nanovm run -i --name demo ubuntu-fc     # interactive serial console; Ctrl-C STOPS the VM
+# demo is now stopped but still EXISTS (permanent, see below). Resume the
+# same VM detached — running the same `run --name demo` again would fail
+# with "already exists":
+./nanovm start demo
 ./nanovm ps -a
-./nanovm logs -f demo
-./nanovm console demo           # follow the serial log (read-only)
+./nanovm logs -f demo           # Ctrl-C leaves this VIEW only; VM keeps running
+./nanovm console demo           # follow the serial log (read-only; typing does nothing, q leaves)
 ./nanovm stop demo
+# A fresh VM with the same name:  ./nanovm rm demo && ./nanovm run --name demo ubuntu-fc
 ```
+
+> **Ctrl-C means three different things:** `run -i` Ctrl-C **stops the VM**
+> (there is no detach key, and Ctrl-C will not interrupt a guest program
+> separately); `logs -f`/`console` Ctrl-C only leaves the view; foreground
+> `proxy` Ctrl-C stops the proxy. There is no `nanovm exec` yet — detached
+> VMs are driven via the console/`logs`, `share`, or (tap mode) raw `ssh`.
 
 Make your own preset:
 
@@ -92,6 +110,34 @@ Make your own preset:
 > their initramfs often lacks ext4 (verified the hard way with Alpine).
 > `scripts/make-ubuntu-fc.sh` downloads a pair known to work.
 
+## Permanence — VMs are permanent until you delete them
+
+A VM is real files, not a session: `~/.local/share/nanovm/vms/<name>/`
+holds its own **writable rootfs copy, its own kernel/initrd copies**,
+`vm.conf`, logs, and `snapshots/`. That means:
+
+- **`stop`, `restart`, and host reboots never delete a VM.** A stopped VM
+  (including one that was running when the host rebooted) is still there
+  afterwards — `nanovm ps -a` shows it as `stopped`, and
+  `nanovm start <vm>` cold-boots the *same disk* again. Guest memory is
+  gone after a reboot unless you restore a snapshot, which is exactly
+  what snapshots are for.
+- **Deleting the source image cannot break a VM.** Kernel/initrd are
+  copied into the VM at create/clone time (reflinked when possible), so
+  `preset rm` only removes the image; VMs made from it keep working.
+  (VMs created by older NanoVM versions are healed automatically: their
+  kernel is localized on next `start`, or when the image is removed.)
+- **Nothing auto-deletes or auto-starts.** There is no daemon, restart
+  policy, or autostart: a rebooted host simply has all VMs stopped until
+  you `start` them. Snapshots live inside the VM dir, so they are deleted
+  (or wiped) together with the VM. Clones are independent copies —
+  erasing the original does **not** erase clones made from it.
+- **State dirs are owner-only** (`0700`/`0600`) by default.
+
+The only ways a VM disappears are the ones you type: `nanovm rm <vm>`
+(plain unlink) or `nanovm wipe <vm>` (secure erase) — see
+[Uninstall & erase](#uninstall--erase-its-data) below.
+
 ## Commands (Docker words, MicroVM meaning)
 
 | | |
@@ -99,10 +145,12 @@ Make your own preset:
 | `preset init/import/ls/show/export/rm`, `images`, `import`, `rmi` | image store |
 | `pull` | future API — explains itself, for now import local folders |
 | `run [--name][--cpus][--memory][--net][--dry-run][-d\|-i] <image>` | create + start |
-| `create`, `start`, `stop`, `restart`, `kill`, `rm [-f]` | lifecycle |
-| `ps [-a]`, `inspect`, `logs [-f]`, `console`, `ssh` | observe / enter |
-| `clone <vm> <name>` | copy a stopped VM incl. disk |
-| `snapshot create/ls/rm/restore <vm> …` | Firecracker full snapshots |
+| `create`, `start`, `stop`, `restart`, `kill`, `rm [-f] [--wipe]` | lifecycle (`--wipe` = secure-erase instead of unlink) |
+| `ps [-a]`, `inspect`, `logs [-f]`, `console`, `ssh` | observe / enter (`console` is read-only) |
+| `clone <vm> <name>` | copy a stopped VM incl. disk+kernel (not `cp` — that word means file copy: use `share`) |
+| `wipe <vm>`, `wipe --vms`, `wipe --all [--yes]` | secure-erase a VM / all VMs / all NanoVM data |
+| `uninstall [--purge] [--yes]` | stop everything + remove installed binaries; `--purge` also erases all data |
+| `snapshot create/ls/rm/restore/fork <vm> …` | Firecracker full snapshots (`fork` = new stopped VM from a snapshot's disk; `rm` secure-erases the RAM dump) |
 | `proxy [start\|stop\|status]`, `net up/down <vm>` | egress proxy + tap |
 | `tui` | raw-terminal dashboard: `j/k` move, `s` start, `x` stop, `c` console, `p` proxy, `d` delete, `q` quit |
 | `doctor`, `completion bash` | diagnostics, shell completion |
@@ -121,11 +169,25 @@ The guest is pointed at the host proxy (`http_proxy=http://HOST:3128` inside
 the guest). The proxy, in `~/.config/nanovm/`:
 
 - `proxy.conf` — `listen=`, `default=deny|allow`, `allow=`/`deny=` domain
-  rules (`*.example.com` supported; deny always wins).
+  rules (`*.example.com` supported; deny always wins), and
+  `connect_ports=443,8443` (default **443 only**: `CONNECT` tunnels may
+  target only these ports, so an allowed hostname can't be used to reach
+  `host:22`/`host:2375`/…). Rules match the *checked* host: userinfo
+  (`http://allowed@evil/`) is stripped before matching, and an absolute-form
+  request's forwarded `Host:` header is rewritten to the checked authority.
 - `secrets.conf` (**chmod 600**, host-only, never copied into a VM, preset or
   log) — lines `sub=FAKE_TOKEN=>REAL_TOKEN`. On plain-HTTP requests the proxy
   replaces fake tokens with real ones in the header block on the way out.
-  The guest and anything inside it only ever see the fake values.
+  The guest and anything inside it only ever see the fake values. A
+  group/world-readable `secrets.conf` is **refused** (no substitutions load).
+  Responses are filtered back (**real → fake**) so an upstream that echoes
+  request headers can't hand the real token to the guest; plain-HTTP
+  responses are re-framed as chunked (Content-Length dropped) to make that
+  safe. Residual: chunked/1xx upstream responses get header filtering only.
+- SSRF guard on resolved addresses: an allowed *hostname* that resolves to
+  loopback/private/link-local (incl. `169.254.169.254` metadata, which is
+  always refused) is denied — only a literal IP the operator allowlisted
+  may be private. Connection children are capped (128) against floods.
 - HTTPS goes through `CONNECT` tunnels: allow/deny is enforced by hostname,
   and the tunnel is end-to-end TLS — so tokens **inside** TLS cannot be
   swapped without MITM (which would need a TLS stack; NanoVM has none by
@@ -171,19 +233,66 @@ This transfers copies (not a live mount/sync): guest changes don't appear on
 the host until you `pull`, and vice versa. VMs created before the share agent
 existed need recreating with `--net vsock` to gain it.
 
+## Uninstall & erase its data
+
+Uninstalling and erasing are **separate on purpose**: removing the binaries
+keeps your permanent VMs (a reinstall resumes them); erasing destroys data
+whether or not the binaries stay.
+
+| Goal | Command |
+|---|---|
+| Remove binaries only (data kept) | `make uninstall` · or `nanovm uninstall` (installed layout) · or `scripts/uninstall.sh` |
+| Secure-erase ONE VM (disk+snapshots+logs overwritten, then removed) | `nanovm wipe <vm>` · or `nanovm rm --wipe <vm>` |
+| Secure-erase an image | `nanovm preset rm <image> --wipe` (alias `rmi --wipe`) |
+| Secure-erase ALL VMs (images kept) | `nanovm wipe --vms --yes` |
+| Erase EVERYTHING (VMs, images, config, `secrets.conf`) | `nanovm wipe --all --yes` · or `make purge` |
+| Plain (fast, unlink-only) delete | `nanovm rm <vm>` / `nanovm preset rm <image>` |
+
+`wipe --all`/`wipe --vms` stop every VM and the proxy first, require
+confirmation (`--yes`, or type `yes` interactively — a non-interactive run
+without `--yes` refuses), and refuse absurd target paths. `uninstall`
+stops running VMs/proxy before removing `nanovm`, `nanovm-bridge`, and
+`nanovm-share` from `<prefix>/bin`; `--purge` erases all data first.
+`make purge` runs `scripts/uninstall.sh --with-data --yes` (honors
+`NANOVM_HOME`/`NANOVM_CONFIG`; add `--remove-firecracker` to also remove
+`~/.local/bin/firecracker`, which is a separate binary NanoVM never bundled).
+
+Honest limits of "secure": `wipe` overwrites the VM's own files (allocated
+extents) and fsyncs before unlinking — but plain copies share reflink
+extents with their source image (writes are copy-on-write, so wiping one
+never corrupts the other), and no userspace tool can guarantee erasure on
+SSDs/flash (wear leveling) or against filesystem/OS snapshots taken
+outside NanoVM. Clones are separate copies: wipe the clone too if its
+data must go. `nanovm doctor` prints the exact data/config/binary paths
+and VM/image counts on your machine.
+
 ## Troubleshooting guest quirks
 
 The Ubuntu CI image is *minimized*, which surprises people:
 
 - `lsblk` showing only a 300M `vda` is normal: the image is one whole-disk
   ext4 filesystem (no partitions), and it's the only disk Firecracker attaches.
+  It is also **fixed-size** — NanoVM has no resize command; to grow a VM,
+  build a larger ext4 rootfs (see `scripts/make-ubuntu-fc.sh`) and recreate.
 - `sudo: command not found`, no `htop`/`btop`: you're already root in the
-  guest, and the minimized image only ships a small package set.
+  guest, and the minimized image only ships a small package set. Run
+  `apt-get …` directly (no `sudo` prefix) as your first commands.
 - `apt` failing with `flAbsPath on /var/lib/dpkg/status failed`: the
   minimized image ships *no* dpkg status file. NanoVM's vsock guest prep
   creates an empty (valid) one at VM create; `scripts/make-ubuntu-fc.sh`
   does the same for fresh images. On an existing VM: `touch
-  /var/lib/dpkg/status && apt-get update` (as root) fixes it.
+  /var/lib/dpkg/status && apt-get update` (as root) fixes it — note
+  `dpkg -l` will look empty afterwards (fresh status file; expected), and
+  this does not fix networking: a `net=none` VM is still offline, recreate
+  with `--net vsock` (and an `allow=` rule — default policy denies all;
+  see `examples/config/proxy.conf.example`).
+- Blank console / kernel panic right after boot: run `nanovm logs -f <vm>`
+  (detached VMs log to `<vm-dir>/serial.log`). Panics about mounting
+  `/dev/vda` or missing init usually mean the wrong kernel pair (must be
+  ELF with ext4+virtio built in — check `file vmlinux`) or a rootfs
+  without `/sbin/init`.
+- After a host reboot, `ps -a` shows your VMs `stopped` — that is correct,
+  not data loss (see Permanence). `nanovm start <vm>` resumes the same disk.
 
 ## Snapshots — what works, what Firecracker forbids
 
@@ -195,15 +304,19 @@ with the snapshot's copy *at the same path* and `PUT /snapshot/load`s with
 `resume_vm:true`. Restoring under a *different* VM name (`--as`) is refused
 with an explanation: FC snapshots record the absolute disk path inside a
 CRC64-protected state file, and FC 1.12's `snapshot-editor` cannot rewrite
-it (verified by experiment). Use `clone` for a fresh VM from snapshot-time
-disk contents instead.
+it (verified by experiment). Use `snapshot fork <vm> <snap> <new-vm>` for a
+fresh, stopped VM from the snapshot-time disk instead (`clone` copies the
+VM's *current* disk). In-place restore resumes the guest running, and the
+pre-restore disk is kept as a backup until the load succeeds.
 
 ## Build & test
 
 ```sh
 make            # cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror …
-make install    # PREFIX=~/.local → ~/.local/bin/nanovm
-make test       # tests/run_tests.sh — 25 checks, no KVM/Firecracker needed
+make install    # PREFIX=~/.local → ~/.local/bin/nanovm (DESTDIR= staging supported)
+make uninstall  # remove those binaries only; data/VMs kept (make purge = + erase all data)
+make test       # tests/run_tests.sh — 59 checks, no KVM/Firecracker needed
+                # (needs python3 + curl for the proxy tests)
 ```
 
 No external libraries are linked: only libc and POSIX/Linux headers
@@ -245,7 +358,8 @@ src/vm.c       VM lifecycle, console pump, snapshots, clone, logs
 src/proxy.c    HTTP proxy: rules, token substitution, CONNECT tunnels
 src/tui.c      raw-terminal dashboard (ANSI escapes, termios)
 presets/       preset format + examples (alpine-minimal skeleton, ubuntu-fc)
-scripts/       make-ubuntu-fc.sh — build the verified bootable image
+scripts/       make-ubuntu-fc.sh — build the verified bootable image;
+               uninstall.sh — remove binaries (+ optionally erase all data)
 tests/         run_tests.sh
 ```
 

@@ -34,6 +34,32 @@ static int g_nsubs = 0;
 static int g_default_allow = 0;
 static char g_listen[128] = "127.0.0.1:3128";
 static int g_listen_port = 3128;
+/* CONNECT tunnels may only target these ports (proxy.conf
+ * connect_ports=443,8443). Default: 443 only — a guest must not use an
+ * allowed hostname to tunnel to arbitrary host ports (22, 2375, ...). */
+static int g_connect_ports[16] = { 443 };
+static int g_nconnect_ports = 1;
+static int connect_port_allowed(int port) {
+    for (int i = 0; i < g_nconnect_ports; i++)
+        if (g_connect_ports[i] == port) return 1;
+    return 0;
+}
+
+/* Fork-flood cap for connection children. */
+static volatile sig_atomic_t g_children = 0;
+static void on_sigchld_count(int sig) {
+    (void)sig;
+    int status;
+    while (waitpid(-1, &status, WNOHANG) > 0)
+        if (g_children > 0) g_children--;
+}
+static void install_child_reaper(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigchld_count;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGCHLD, &sa, NULL);
+}
 
 static void lower_copy(char *dst, size_t cap, const char *src) {
     snprintf(dst, cap, "%s", src);
@@ -83,6 +109,17 @@ static int load_proxy_conf(void) {
         } else if (strncmp(t, "default=", 8) == 0) {
             char *v = nv_trim(t + 8);
             g_default_allow = (strcmp(v, "allow") == 0);
+        } else if (strncmp(t, "connect_ports=", 14) == 0) {
+            char *v = nv_trim(t + 14);
+            g_nconnect_ports = 0;
+            char *sv = NULL;
+            for (char *tok = strtok_r(v, ",", &sv); tok && g_nconnect_ports < 16; tok = strtok_r(NULL, ",", &sv)) {
+                tok = nv_trim(tok);
+                if (!*tok) continue;
+                int p = atoi(tok);
+                if (p > 0 && p <= 65535) g_connect_ports[g_nconnect_ports++] = p;
+            }
+            if (g_nconnect_ports == 0) g_connect_ports[g_nconnect_ports++] = 443;
         } else if (strncmp(t, "allow=", 6) == 0 && g_nrules < MAX_RULES) {
             snprintf(g_rules[g_nrules].pattern, sizeof(g_rules[0].pattern), "%s", nv_trim(t + 6));
             g_rules[g_nrules].allow = 1;
@@ -101,13 +138,14 @@ static int load_secrets(void) {
     char path[1024];
     snprintf(path, sizeof(path), "%s/secrets.conf", nv_config_dir());
     struct stat st;
-    if (stat(path, &st) == 0) {
-        if ((st.st_mode & 0077) != 0) {
-            fprintf(stderr,
-                    "nanovm proxy: WARNING: %s is group/world readable (mode %03o).\n"
-                    "It holds REAL tokens — the guest must never see it. Fix: chmod 600 %s\n",
-                    path, (unsigned)(st.st_mode & 0777), path);
-        }
+    if (stat(path, &st) == 0 && (st.st_mode & 0077) != 0) {
+        /* Refuse (not warn): a group/world-readable secrets file means
+         * the real tokens are already exposed to other local users. */
+        fprintf(stderr,
+                "nanovm proxy: REFUSING to load %s: it is group/world readable (mode %03o).\n"
+                "It holds REAL tokens. Fix: chmod 600 %s — until then no token substitution runs.\n",
+                path, (unsigned)(st.st_mode & 0777), path);
+        return 0;
     }
     char *data = NULL;
     if (nv_read_file(path, &data, NULL) != 0) return 0; /* no substitutions */
@@ -161,6 +199,55 @@ static char *apply_subs(const char *buf) {
         (void)cap;
     }
     return cur;
+}
+
+/* Length-based replace-all (response bodies may contain NULs). */
+static char *replace_all_len(const char *buf, size_t len, const char *from,
+                             const char *to, size_t *outlen) {
+    size_t fl = strlen(from), tl = strlen(to);
+    char *out = nv_xmalloc(len + 1);
+    size_t olen = 0, ocap = len + 1;
+    const char *p = buf, *endp = buf + len;
+    while (p < endp) {
+        const char *hit = NULL;
+        if (fl && (size_t)(endp - p) >= fl) hit = memmem(p, (size_t)(endp - p), from, fl);
+        const char *seg_end = hit ? hit : endp;
+        size_t seg = (size_t)(seg_end - p);
+        if (olen + seg + tl + 1 > ocap) {
+            ocap = (olen + seg + tl + 1) * 2;
+            out = nv_xrealloc(out, ocap);
+        }
+        memcpy(out + olen, p, seg); olen += seg;
+        if (!hit) break;
+        memcpy(out + olen, to, tl); olen += tl;
+        p = hit + fl;
+    }
+    out[olen] = '\0';
+    *outlen = olen;
+    return out;
+}
+
+/* Reverse substitution for RESPONSE bytes: real -> fake, so an upstream
+ * that echoes request headers (httpbin-style) cannot hand the real
+ * token back to the guest. Length-based; caller frees. */
+static char *reverse_subs_len(const char *buf, size_t len, size_t *outlen) {
+    char *cur = nv_xmalloc(len + 1);
+    memcpy(cur, buf, len);
+    cur[len] = '\0';
+    size_t clen = len;
+    for (int i = 0; i < g_nsubs; i++) {
+        size_t nl = 0;
+        char *nx = replace_all_len(cur, clen, g_subs[i].real, g_subs[i].fake, &nl);
+        free(cur);
+        cur = nx; clen = nl;
+    }
+    *outlen = clen;
+    return cur;
+}
+
+static char *reverse_subs_str(const char *s) {
+    size_t nl = 0;
+    return reverse_subs_len(s, strlen(s), &nl);
 }
 
 /* --- buffered reader preserving bytes after header terminator --------- */
@@ -255,6 +342,128 @@ static void relay(int a, int b, Reader *ra, Reader *rb) {
     (void)rb;
 }
 
+static void buf_append(char **buf, size_t *len, size_t *cap, const char *data, size_t n) {
+    if (*len + n + 1 > *cap) {
+        *cap = (*len + n + 1) * 2;
+        *buf = nv_xrealloc(*buf, *cap);
+    }
+    memcpy(*buf + *len, data, n);
+    *len += n;
+    (*buf)[*len] = '\0';
+}
+
+static int write_chunk_frame(int fd, const char *data, size_t len) {
+    char hdr[32];
+    int hn = snprintf(hdr, sizeof(hdr), "%zx\r\n", len);
+    if (write_all(fd, hdr, (size_t)hn) != 0) return -1;
+    if (len && write_all(fd, data, len) != 0) return -1;
+    return write_all(fd, "\r\n", 2);
+}
+
+/* Plain-HTTP response relay with reverse token filtering. The caller
+ * has already sent chunked response headers (Content-Length removed),
+ * so filtered (shorter) replacements cannot corrupt framing. Bytes are
+ * held back by (max real-token length - 1) so a token split across
+ * reads is still caught; the tail is flushed at upstream EOF, followed
+ * by the terminating chunk. Client->upstream is relayed plainly. */
+static void relay_response_filtered(int cfd, int ufd, Reader *cr, Reader *ur) {
+    size_t holdback = 0;
+    for (int i = 0; i < g_nsubs; i++) {
+        size_t rl = strlen(g_subs[i].real);
+        if (rl > 0 && rl - 1 > holdback) holdback = rl - 1;
+    }
+    char *pend = NULL;
+    size_t plen = 0, pcap = 0;
+    if (ur->end > ur->start) {
+        buf_append(&pend, &plen, &pcap, ur->buf + ur->start, ur->end - ur->start);
+        ur->start = ur->end = 0;
+        size_t nl = 0;
+        char *nx = reverse_subs_len(pend, plen, &nl);
+        free(pend); pend = nx; plen = nl; pcap = nl + 1;
+    }
+    int c_open = 1, u_open = 1, flushed = 0;
+    while (!flushed) {
+        struct pollfd p[2];
+        p[0].fd = cfd; p[0].events = c_open ? POLLIN : 0; p[0].revents = 0;
+        p[1].fd = ufd; p[1].events = u_open ? POLLIN : 0; p[1].revents = 0;
+        int pr = poll(p, 2, 10000);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr == 0) continue;
+        if (c_open && (p[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+            if (cr->end > cr->start) {
+                write_all(ufd, cr->buf + cr->start, cr->end - cr->start);
+                cr->start = cr->end = 0;
+            }
+            char tmp[16384];
+            ssize_t n = read(cfd, tmp, sizeof(tmp));
+            if (n > 0) write_all(ufd, tmp, (size_t)n);
+            else { c_open = 0; shutdown(ufd, SHUT_WR); }
+        }
+        if (u_open && (p[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            char tmp[16384];
+            ssize_t n = read(ufd, tmp, sizeof(tmp));
+            if (n > 0) {
+                buf_append(&pend, &plen, &pcap, tmp, (size_t)n);
+                size_t nl = 0;
+                char *nx = reverse_subs_len(pend, plen, &nl);
+                free(pend); pend = nx; plen = nl; pcap = nl + 1;
+                if (plen > holdback) {
+                    size_t emit = plen - holdback;
+                    write_chunk_frame(cfd, pend, emit);
+                    memmove(pend, pend + emit, plen - emit);
+                    plen -= emit;
+                    pend[plen] = '\0';
+                }
+            } else {
+                u_open = 0;
+                if (plen > 0) write_chunk_frame(cfd, pend, plen);
+                write_chunk_frame(cfd, "", 0); /* terminating chunk (no trailing CRLF needed past it) */
+                flushed = 1;
+            }
+        }
+        if (!u_open) break;
+    }
+    free(pend);
+    (void)cr;
+}
+
+/* Classify a resolved upstream address: 0 public, 1 loopback/private/
+ * unique-local, 2 link-local (always blocked: 169.254.169.254 cloud
+ * metadata, fe80::/10). Map IPv4-mapped IPv6 to its IPv4 class. */
+static int addr_block_class(const struct sockaddr *sa) {
+    if (sa->sa_family == AF_INET) {
+        const unsigned char *b = (const unsigned char *)&((const struct sockaddr_in *)sa)->sin_addr.s_addr;
+        if (b[0] == 169 && b[1] == 254) return 2;
+        if (b[0] == 127 || b[0] == 10 || b[0] == 0) return 1;
+        if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return 1;
+        if (b[0] == 192 && b[1] == 168) return 1;
+        return 0;
+    }
+    if (sa->sa_family == AF_INET6) {
+        const unsigned char *b = ((const struct sockaddr_in6 *)sa)->sin6_addr.s6_addr;
+        static const unsigned char mapped[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+        if (memcmp(b, mapped, 12) == 0) {
+            const unsigned char *v4 = b + 12;
+            if (v4[0] == 169 && v4[1] == 254) return 2;
+            if (v4[0] == 127 || v4[0] == 10 || v4[0] == 0) return 1;
+            if (v4[0] == 172 && v4[1] >= 16 && v4[1] <= 31) return 1;
+            if (v4[0] == 192 && v4[1] == 168) return 1;
+            return 0;
+        }
+        if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) return 2; /* fe80::/10 */
+        if (IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6 *)sa)->sin6_addr)) return 1;
+        if ((b[0] & 0xfe) == 0xfc) return 1; /* fc00::/7 */
+        return 0;
+    }
+    return 0;
+}
+
+static int host_is_ip_literal(const char *host) {
+    struct in_addr a4;
+    struct in6_addr a6;
+    return inet_pton(AF_INET, host, &a4) == 1 || inet_pton(AF_INET6, host, &a6) == 1;
+}
+
 static int connect_upstream(const char *host, int port) {
     char portbuf[32];
     snprintf(portbuf, sizeof(portbuf), "%d", port);
@@ -263,8 +472,19 @@ static int connect_upstream(const char *host, int port) {
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(host, portbuf, &hints, &res) != 0) return -1;
+    /* SSRF guard on the RESOLVED addresses (same lookup we connect to,
+     * so no re-resolution race): an allowed hostname that resolves to
+     * loopback/private/link-local is refused — unless the operator
+     * literally allowlisted that IP (tests/upstreams on loopback).
+     * Link-local (cloud metadata) is refused unconditionally. This
+     * also neutralizes decimal-IP forms (2130706433) and trailing-dot
+     * loopback names, which resolve here but match no literal rule. */
+    int literal = host_is_ip_literal(host);
     int fd = -1;
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        int cls = addr_block_class(ai->ai_addr);
+        if (cls == 2) continue;
+        if (cls == 1 && !literal) continue;
         fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd < 0) continue;
         struct timeval tv; tv.tv_sec = 10; tv.tv_usec = 0;
@@ -356,8 +576,12 @@ static void handle_client(int cfd) {
 
     if (is_connect) {
         auth_copy = nv_xstrdup(target);
+        /* Strip any userinfo ("user@host:port") — last '@' wins, same as
+         * the plain-HTTP branch, so the rule check sees the real host. */
+        char *at = strrchr(auth_copy, '@');
+        char *hp = at ? at + 1 : auth_copy;
         char *h = NULL;
-        int p = split_hostport(auth_copy, &h);
+        int p = split_hostport(hp, &h);
         snprintf(hostbuf, sizeof(hostbuf), "%s", h);
         up.port = (p > 0) ? p : 443;
         up.host = hostbuf;
@@ -374,18 +598,35 @@ static void handle_client(int cfd) {
         snprintf(hostbuf, sizeof(hostbuf), "%s", hh);
         up.port = (p > 0) ? p : 80;
         up.host = hostbuf;
-        /* Rewrite request line to origin-form. */
+        /* Rewrite request line to origin-form AND the Host header to the
+         * authority we actually checked+connect to. Forwarding a guest-
+         * supplied mismatched Host would let it select a different
+         * vhost (possibly an internal admin app) on the allowed IP. */
         const char *origin = slash ? slash : "/";
         char *eol = strstr(headers, "\r\n");
-        size_t rest_len = eol ? strlen(eol) : 0;
-        char *nh = nv_xmalloc(strlen(method) + strlen(origin) + strlen(version) + rest_len + 64);
-        snprintf(nh, strlen(method) + strlen(origin) + strlen(version) + rest_len + 64,
-                 "%s %s %s%s\r\n", method, origin, *version ? version : "HTTP/1.1",
-                 eol ? eol : "");
-        /* headers block already ends with \r\n\r\n; eol part includes it */
+        char authhost[600];
+        if (p > 0) snprintf(authhost, sizeof(authhost), "%s:%d", hostbuf, p);
+        else snprintf(authhost, sizeof(authhost), "%s", hostbuf);
+        char *nh = NULL;
+        size_t nhlen = 0;
+        FILE *ms = open_memstream(&nh, &nhlen);
+        if (!ms) { free(headers); free(raw); free(auth_copy); return; }
+        fprintf(ms, "%s %s %s\r\n", method, origin, *version ? version : "HTTP/1.1");
+        const char *lp = eol ? eol + 2 : NULL;
+        while (lp && *lp) {
+            const char *le = strstr(lp, "\r\n");
+            size_t ll = le ? (size_t)(le - lp) : strlen(lp);
+            if (ll == 0) { fprintf(ms, "\r\n"); break; }
+            if (ll > 5 && strncasecmp(lp, "Host:", 5) == 0)
+                fprintf(ms, "Host: %s\r\n", authhost);
+            else
+                fprintf(ms, "%.*s\r\n", (int)ll, lp);
+            if (!le) break;
+            lp = le + 2;
+        }
+        fclose(ms);
         free(headers);
         headers = nh;
-        /* Ensure terminator present (it is, from original). */
     } else {
         /* Origin-form: upstream is the Host header (proxy-as-origin, used
          * in tests and simple clients). */
@@ -406,6 +647,12 @@ static void handle_client(int cfd) {
     if (!host_allowed(up.host)) {
         fprintf(stderr, "nanovm proxy: DENY %s %s:%d\n", method, up.host, up.port);
         send_status(cfd, 403, "nanovm proxy: domain denied by policy (proxy.conf)\n");
+        free(raw); free(headers); free(auth_copy);
+        return;
+    }
+    if (is_connect && !connect_port_allowed(up.port)) {
+        fprintf(stderr, "nanovm proxy: DENY CONNECT %s:%d (port not in connect_ports)\n", up.host, up.port);
+        send_status(cfd, 403, "nanovm proxy: CONNECT port denied (see connect_ports= in proxy.conf)\n");
         free(raw); free(headers); free(auth_copy);
         return;
     }
@@ -441,7 +688,55 @@ static void handle_client(int cfd) {
         write_all(ufd, swapped, strlen(swapped));
         free(swapped);
         free(headers);
-        relay(cfd, ufd, &cr, &ur);
+        /* Response path: reverse-filter real tokens back to fake ones
+         * (an upstream echoing headers must not leak the real token to
+         * the guest). We re-frame as chunked with Content-Length removed
+         * so the length change cannot corrupt framing. Chunked/1xx
+         * upstream responses are forwarded with filtered HEADERS only
+         * (documented residual: their bodies are not re-framed). */
+        size_t rhl = 0, roff = 0;
+        char *rraw = read_headers(&ur, &rhl, &roff);
+        if (!rraw) {
+            relay(cfd, ufd, &cr, &ur);
+        } else {
+            char *te = header_value(rraw, "Transfer-Encoding");
+            int chunked_resp = (te && strcasestr(te, "chunked") != NULL);
+            free(te);
+            int interim = (strncmp(rraw, "HTTP/", 5) == 0 && rraw[9] == '1');
+            char *hdrblock = nv_xstrndup(rraw, rhl + 4);
+            if (chunked_resp || interim) {
+                char *fh = reverse_subs_str(hdrblock);
+                write_all(cfd, fh, strlen(fh));
+                free(fh);
+                relay(cfd, ufd, &cr, &ur);
+            } else {
+                char *nh = NULL;
+                size_t nhsz = 0;
+                FILE *ms = open_memstream(&nh, &nhsz);
+                if (ms) {
+                    const char *lp = hdrblock;
+                    while (lp && *lp && (size_t)(lp - hdrblock) < rhl) {
+                        const char *le = strstr(lp, "\r\n");
+                        size_t ll = le ? (size_t)(le - lp) : strlen(lp);
+                        if (ll == 0) break;
+                        if (!(ll >= 15 && strncasecmp(lp, "Content-Length:", 15) == 0))
+                            fprintf(ms, "%.*s\r\n", (int)ll, lp);
+                        if (!le) break;
+                        lp = le + 2;
+                    }
+                    fprintf(ms, "Transfer-Encoding: chunked\r\n\r\n");
+                    fclose(ms);
+                    char *fh = reverse_subs_str(nh);
+                    write_all(cfd, fh, strlen(fh));
+                    free(fh); free(nh);
+                    relay_response_filtered(cfd, ufd, &cr, &ur);
+                } else {
+                    relay(cfd, ufd, &cr, &ur);
+                }
+            }
+            free(hdrblock);
+            free(rraw);
+        }
     }
     close(ufd);
     free(raw);
@@ -505,7 +800,7 @@ int nv_proxy_main(const char *listen_override, const char *uds_override) {
         sa.sa_handler = on_proxy_stop;
         sigaction(SIGINT, &sa, NULL);
         sigaction(SIGTERM, &sa, NULL);
-        signal(SIGCHLD, SIG_IGN);
+        install_child_reaper();
         signal(SIGPIPE, SIG_IGN);
         fprintf(stderr, "nanovm proxy: vsock-uds listening on %s (%d rules, default=%s, %d token substitutions)\n",
                 uds_override, g_nrules, g_default_allow ? "allow" : "deny", g_nsubs);
@@ -516,6 +811,7 @@ int nv_proxy_main(const char *listen_override, const char *uds_override) {
             if (pr <= 0) continue;
             int cfd = accept(lfd, NULL, NULL);
             if (cfd < 0) continue;
+            if (g_children >= 128) { close(cfd); continue; } /* fork-flood cap */
             pid_t pid = fork();
             if (pid == 0) {
                 close(lfd);
@@ -524,6 +820,7 @@ int nv_proxy_main(const char *listen_override, const char *uds_override) {
                 close(cfd);
                 _exit(0);
             }
+            if (pid > 0) g_children++;
             close(cfd);
         }
         close(lfd);
@@ -591,7 +888,7 @@ int nv_proxy_main(const char *listen_override, const char *uds_override) {
     sa.sa_handler = on_proxy_stop;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
-    signal(SIGCHLD, SIG_IGN); /* auto-reap connection children */
+    install_child_reaper(); /* reaps + counts connection children */
     signal(SIGPIPE, SIG_IGN);
 
     fprintf(stderr, "nanovm proxy: listening on %s (%d rules, default=%s, %d token substitutions)\n",
@@ -607,6 +904,7 @@ int nv_proxy_main(const char *listen_override, const char *uds_override) {
         if (pr <= 0) continue;
         int cfd = accept(lfd, NULL, NULL);
         if (cfd < 0) continue;
+        if (g_children >= 128) { close(cfd); continue; } /* fork-flood cap */
         pid_t pid = fork();
         if (pid == 0) {
             close(lfd);
@@ -615,6 +913,7 @@ int nv_proxy_main(const char *listen_override, const char *uds_override) {
             close(cfd);
             _exit(0);
         }
+        if (pid > 0) g_children++;
         close(cfd);
     }
     close(lfd);
@@ -639,7 +938,10 @@ static pid_t proxy_running_pid(void) {
         free(data);
     }
     free(path);
-    if (pid > 0 && nv_pid_alive(pid)) return pid;
+    /* Identity check: a stale pidfile after a reboot must not make us
+     * signal (or trust) a recycled pid owned by an unrelated process. */
+    if (pid > 0 && nv_pid_alive(pid) && nv_pid_cmdline_has(pid, "proxy", "--foreground"))
+        return pid;
     return 0;
 }
 
@@ -655,7 +957,7 @@ int nv_proxy_start(void) {
         setsid();
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) dup2(devnull, STDIN_FILENO);
-        int logfd = open(logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        int logfd = open(logpath, O_WRONLY | O_CREAT | O_APPEND, 0600);
         if (logfd >= 0) { dup2(logfd, STDOUT_FILENO); dup2(logfd, STDERR_FILENO); }
         execl("/proc/self/exe", "nanovm", "proxy", "--foreground", (char *)NULL);
         _exit(127);

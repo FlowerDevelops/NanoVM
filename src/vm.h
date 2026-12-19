@@ -26,6 +26,14 @@ int nv_vm_stop(const char *name, int force);
 int nv_vm_restart(const char *name);
 int nv_vm_kill(const char *name);
 int nv_vm_remove(const char *name, int force);
+/* Secure-erase one VM (overwrite disk/snapshots/logs, then remove).
+ * A running VM needs force=1. Clones are separate copies, not erased. */
+int nv_vm_wipe(const char *name, int force);
+int nv_vm_wipe_all_vms(void);
+/* Permanence: copy the VM's kernel/initrd into its own dir (if they still
+ * point at the source image) and rewrite vm.conf to the local basenames,
+ * so the VM stays runnable after its image is removed. 0 = ok/local. */
+int nv_vm_detach_from_image(const char *name);
 int nv_vm_clone(const char *src, const char *dst);
 int nv_vm_ps(int show_all);
 int nv_vm_inspect(const char *name);
@@ -35,6 +43,9 @@ int nv_vm_ssh(const char *name);
 int nv_vm_snapshot_create(const char *vm, const char *snap);
 int nv_vm_snapshot_list(const char *vm);
 int nv_vm_snapshot_restore(const char *vm, const char *snap, const char *as_name);
+/* New stopped VM whose disk is the snapshot-time rootfs copy (cold
+ * boot from it; memory state is not resumed — that is restore's job). */
+int nv_vm_snapshot_fork(const char *vm, const char *snap, const char *new_name);
 int nv_vm_snapshot_delete(const char *vm, const char *snap);
 int nv_vm_snapshot_image(const char *vm);
 

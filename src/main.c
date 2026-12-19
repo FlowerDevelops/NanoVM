@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,7 +31,7 @@ static void usage(FILE *out) {
 "  preset ls | preset list              list images\n"
 "  preset show <name>                   show image preset.conf\n"
 "  preset export <name> <folder>        copy an image out to share it\n"
-"  preset rm <name>      (alias: rmi)   delete an image\n"
+"  preset rm <name> [--wipe]  (alias: rmi)  delete an image (--wipe = secure-erase its files)\n"
 "  images                               alias for `preset ls`\n"
 "  import <folder>                      alias for `preset import`\n"
 "  pull <name>                          FUTURE: download other's presets (your API later).\n"
@@ -42,21 +43,28 @@ static void usage(FILE *out) {
 "                                       create + start. Default: detached.\n"
 "                                       -i attaches a writable serial console (Ctrl-C stops).\n"
 "  create [--name NAME] ... <image>     create without starting (prints the name)\n"
-"  start <vm> | stop <vm> | restart <vm> | kill <vm>\n"
+"  start [-i] <vm> | stop <vm> | restart <vm> | kill <vm>\n"
 "  ps [-a|--all]                        list VMs (running only, or all with -a)\n"
-"  rm [-f|--force] <vm>                 delete a VM + its disk copy\n"
+"  rm [-f|--force] [--wipe] <vm>        delete a VM + its disk copy (--wipe = overwrite-then-delete)\n"
+"  wipe [-f] <vm> | wipe --vms | wipe --all [--yes]\n"
+"                                       secure-erase a VM / all VMs / ALL NanoVM data\n"
+"                                       (disks, snapshots, logs, images, proxy secrets)\n"
+"  uninstall [--purge] [--yes]          stop VMs+proxy, remove installed binaries next to\n"
+"                                       this executable; --purge also erases all data.\n"
+"                                       (Repo build: `make uninstall` / scripts/uninstall.sh.)\n"
 "  clone <vm> <new-name>                copy a stopped VM (disk included)\n"
 "  inspect <vm|image>                   show config + state\n"
 "  logs [-f|--follow] <vm>              serial log\n"
-"  console <vm>                         follow serial log of a running VM (q leaves)\n"
+"  console <vm>                         follow serial log of a running VM (READ-ONLY; q leaves)\n"
 "  ssh <vm>                             ssh to guest_ip (needs net + guest_ip in preset)\n"
 "  share push <vm> <local-or-dir> <guest-dir>\n"
 "  share pull <vm> <guest-path> <local-or-dir>\n"
 "  share ls <vm> [guest-dir]            on-demand file sharing (vsock VMs only;\n"
 "                                       nothing is shared by default)\n"
 "  snapshot create <vm> <snap>          Firecracker full snapshot (VM must be running)\n"
-"  snapshot ls <vm> | snapshot rm <vm> <snap>\n"
-"  snapshot restore <vm> <snap>         in-place restore (VM must be stopped)\n"
+"  snapshot ls <vm> | snapshot rm <vm> <snap>   (rm secure-erases the RAM dump)\n"
+"  snapshot restore <vm> <snap>         in-place restore, VM RESUMES (VM must be stopped)\n"
+"  snapshot fork <vm> <snap> <new-vm>   fresh stopped VM from the snapshot-time disk\n"
 "\n"
 "Proxy  (Internet <- Proxy [real tokens] <- MicroVM [fake tokens])\n"
 "  proxy                                run proxy in foreground (config: ~/.config/nanovm/)\n"
@@ -74,7 +82,10 @@ static void usage(FILE *out) {
 "Storage (local only, no daemon, no cloud):\n"
 "  $NANOVM_HOME (default ~/.local/share/nanovm): images/, vms/, proxy.pid/log\n"
 "  Config: $NANOVM_CONFIG (default ~/.config/nanovm): proxy.conf, secrets.conf (0600!)\n"
-"  Firecracker: $NANOVM_FIRECRACKER or `firecracker` on PATH. See README.md.\n", out);
+"  Firecracker: $NANOVM_FIRECRACKER or `firecracker` on PATH. See README.md.\n"
+"  Permanence: a VM's disk+kernel+config live in vms/<name>/ until you\n"
+"  `rm`/`wipe` it — stop, restart and host reboots never delete a VM\n"
+"  (after a reboot it is simply stopped; `nanovm start <vm>` resumes it).\n", out);
 }
 
 static int arg_is(const char *a, const char *b) { return a && b && strcmp(a, b) == 0; }
@@ -108,6 +119,25 @@ static const char *first_positional(int argc, char **argv, int from) {
     }
     return NULL;
 }
+/* Positional AFTER the first one: single-operand commands use this to
+ * reject `stop a b` instead of silently acting only on `a` (Docker
+ * power users script multi-operand forms; failing loudly beats
+ * half-doing the command). */
+static const char *second_positional(int argc, char **argv, int from) {
+    const char *first = first_positional(argc, argv, from);
+    if (!first) return NULL;
+    int idx = from;
+    while (idx < argc && argv[idx] != first) idx++;
+    return first_positional(argc, argv, idx + 1);
+}
+
+static int reject_extra(const char *cmd, const char *extra) {
+    if (!extra) return 0;
+    fprintf(stderr, "nanovm: %s: unexpected argument '%s' (this command takes a single <vm>)\n",
+            cmd, extra);
+    return 1;
+}
+
 static void flag_value(int argc, char **argv, const char *flag, char *out, size_t outsz) {
     /* --flag value */
     const char *v = find_flag_value(argc, argv, flag);
@@ -121,7 +151,31 @@ static void flag_value(int argc, char **argv, const char *flag, char *out, size_
     out[0] = '\0';
 }
 
+static int agent_found(const char *fname) {
+    char exepath[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", exepath, sizeof(exepath) - 1);
+    if (n > 0) {
+        exepath[n] = '\0';
+        char *slash = strrchr(exepath, '/');
+        if (slash) {
+            *slash = '\0';
+            char *cand = nv_path_join(exepath, fname);
+            int ok = access(cand, X_OK) == 0;
+            free(cand);
+            if (ok) return 1;
+            char *sub = nv_path_join(exepath, "guest");
+            cand = nv_path_join(sub, fname);
+            free(sub);
+            ok = access(cand, X_OK) == 0;
+            free(cand);
+            if (ok) return 1;
+        }
+    }
+    return access(fname, X_OK) == 0;
+}
+
 static int cmd_doctor(void) {
+    int failures = 0; /* required checks only: firecracker + /dev/kvm */
     printf("NanoVM %s doctor\n", NANOVM_VERSION);
     struct utsname un;
     if (uname(&un) == 0)
@@ -131,15 +185,21 @@ static int cmd_doctor(void) {
     int fc_ok = nv_is_exec(fc) || (strchr(fc, '/') == NULL && nv_is_exec(fc));
     /* PATH search already resolved a full path when found. */
     printf("  firecracker: %s [%s]\n", fc, nv_is_exec(fc) ? "OK" : "NOT FOUND");
-    if (!nv_is_exec(fc))
-        printf("    -> download a release binary, put it on PATH, or set NANOVM_FIRECRACKER\n");
+    if (!nv_is_exec(fc)) {
+        failures++;
+        printf("    -> scripts/install-firecracker.sh, or put firecracker on PATH, or set NANOVM_FIRECRACKER\n");
+    }
     free(fc);
     (void)fc_ok;
 
     int kvmfd = open("/dev/kvm", O_RDWR);
     printf("  /dev/kvm: %s\n", kvmfd >= 0 ? "OK (read/write)" : strerror(errno));
     if (kvmfd >= 0) close(kvmfd);
-    else printf("    -> Firecracker needs KVM: be in group `kvm` or chmod the device\n");
+    else {
+        failures++;
+        printf("    -> Firecracker needs KVM: sudo usermod -aG kvm $USER, then log out/in;\n"
+               "       also check virtualization is enabled in BIOS/firmware (VT-x/AMD-V)\n");
+    }
 
     printf("  /dev/tun: %s\n", nv_exists("/dev/tun") ? "present" :
            "absent (tap networking unavailable; console-only still works)");
@@ -163,6 +223,68 @@ static int cmd_doctor(void) {
     char *img = nv_images_dir();
     printf("  images dir: %s\n", img);
     free(img);
+
+    /* Optional-tool checks (warn only: only net=vsock / net=tap|proxy
+     * modes need them). */
+    {
+        int have_debugfs = 0;
+        const char *path = getenv("PATH");
+        if (path) {
+            char *copy = nv_xstrdup(path);
+            char *save = NULL;
+            for (char *tok = strtok_r(copy, ":", &save); tok && !have_debugfs; tok = strtok_r(NULL, ":", &save)) {
+                char *cand = nv_path_join(*tok ? tok : ".", "debugfs");
+                have_debugfs = access(cand, X_OK) == 0;
+                free(cand);
+            }
+            free(copy);
+        }
+        printf("  debugfs: %s %s\n", have_debugfs ? "present" : "NOT FOUND",
+               have_debugfs ? "[OK]" : "[needed for net=vsock injection + apt fix: sudo apt install e2fsprogs]");
+        printf("  guest nanovm-bridge: %s %s\n", agent_found("nanovm-bridge") ? "found" : "NOT FOUND",
+               agent_found("nanovm-bridge") ? "[OK]" : "[needed for net=vsock: run `make` in the repo root, or `make install`]");
+        printf("  guest nanovm-share: %s\n", agent_found("nanovm-share") ? "found [OK]" : "NOT FOUND [needed for `share`]");
+    }
+
+    /* State inventory: exactly what uninstall/erase would remove. */
+    {
+        char exepath[PATH_MAX];
+        ssize_t n = readlink("/proc/self/exe", exepath, sizeof(exepath) - 1);
+        if (n > 0) {
+            exepath[n] = '\0';
+            printf("  this executable: %s\n", exepath);
+        }
+        char **vms = NULL, **imgs = NULL;
+        int nvm = nv_vm_list_names(&vms);
+        int nimg = nv_preset_list_names(&imgs);
+        printf("  stored: %d VM(s), %d image(s)\n", nvm, nimg);
+        int broken = 0;
+        for (int i = 0; i < nvm; i++) {
+            NvConfig vc;
+            char vdir[1024], kpath[1024], rpath[1024];
+            if (nv_vm_load(vms[i], &vc, vdir, sizeof(vdir)) != 0) continue;
+            nv_config_resolve(vdir, vc.kernel, kpath, sizeof(kpath));
+            snprintf(rpath, sizeof(rpath), "%s/rootfs.ext4", vdir);
+            if (!nv_exists(kpath) || !nv_exists(rpath)) {
+                printf("  WARNING: VM '%s' is permanent on disk but %s — it will not start until restored\n",
+                       vms[i], !nv_exists(kpath) ? "its kernel file is missing" : "its disk is missing");
+                broken++;
+            }
+            free(vms[i]);
+        }
+        free(vms);
+        for (int i = 0; i < nimg; i++) free(imgs[i]);
+        free(imgs);
+        (void)broken;
+        printf("  uninstall: `make uninstall` (binaries only, data kept) or `nanovm uninstall [--purge]`;\n"
+               "  erase a VM's data: `nanovm wipe <vm>`; erase everything: `nanovm wipe --all --yes`\n");
+    }
+
+    if (failures) {
+        printf("doctor: %d required check(s) FAILED (see above) — exit 1\n", failures);
+        return 1;
+    }
+    printf("doctor: all required checks OK\n");
     return 0;
 }
 
@@ -196,6 +318,15 @@ static int cmd_net(int argc, char **argv) {
         fprintf(stderr, "nanovm net: VM '%s' needs tap= and host_ip= in its config\n"
                         "(edit the source preset, or recreate the VM)\n", vmname);
         return 1;
+    }
+    {
+        /* tap/host_ip are handed to `sudo ip`: re-validate them here so
+         * a hand-edited vm.conf cannot smuggle options to ip(8). */
+        char verr[512];
+        if (nv_config_validate(&c, vmdir, 0, verr, sizeof(verr), NULL) != 0) {
+            fprintf(stderr, "nanovm: VM '%s' config: %s\n", vmname, verr);
+            return 1;
+        }
     }
     /* All commands go through execvp("sudo", "ip", ...) — no shell, so
      * config values cannot inject commands. `ip` must be installed. */
@@ -233,6 +364,146 @@ static int cmd_net(int argc, char **argv) {
     return 0;
 }
 
+/* Bulk-erase confirmation: --yes, or (interactive only) type "yes".
+ * Non-interactive without --yes always refuses, so a scripted
+ * `wipe --all` can never fire by accident. */
+static int confirm_bulk(int argc, char **argv, const char *what) {
+    if (has_flag(argc, argv, "--yes", "-y")) return 1;
+    if (!isatty(STDIN_FILENO)) {
+        fprintf(stderr, "nanovm: refusing to erase %s without confirmation.\n"
+                        "Re-run with --yes (scripts) to confirm.\n", what);
+        return 0;
+    }
+    fprintf(stderr, "Erase %s? This cannot be undone. Type 'yes' to confirm: ", what);
+    fflush(stderr);
+    char line[64];
+    if (!fgets(line, sizeof(line), stdin)) return 0;
+    line[strcspn(line, "\r\n")] = '\0';
+    nv_trim(line);
+    return strcmp(line, "yes") == 0;
+}
+
+/* Refuse absurd wipe targets (defense against a hostile/broken
+ * NANOVM_HOME): absolute, at least two components, not "/", not ~. */
+static int path_safe_to_wipe(const char *p) {
+    if (!p || p[0] != '/' || strcmp(p, "/") == 0) return 0;
+    const char *home = getenv("HOME");
+    if (home && *home && strcmp(p, home) == 0) return 0;
+    if (strstr(p, "/../") || (strlen(p) >= 3 && strcmp(p + strlen(p) - 3, "/..") == 0))
+        return 0;
+    int slashes = 0;
+    for (const char *q = p; *q; q++) if (*q == '/') slashes++;
+    return slashes >= 2;
+}
+
+/* Erase ALL NanoVM data (running things stopped first): every VM
+ * (secure-wiped), every image (secure-wiped), then the data + config
+ * roots themselves (proxy pid/log, proxy.conf, secrets.conf).
+ * Binaries stay installed. Caller must have confirmed. */
+static int wipe_all_data(int argc, char **argv) {
+    if (!confirm_bulk(argc, argv, "ALL NanoVM data (every VM disk/snapshot/log, every image, proxy config and secrets)"))
+        return 1;
+    nv_proxy_stop();
+    int rc = nv_vm_wipe_all_vms();
+    char **imgs = NULL;
+    int nimg = nv_preset_list_names(&imgs);
+    for (int i = 0; i < nimg; i++) {
+        if (nv_preset_remove(imgs[i], 1) != 0) rc = 1;
+        free(imgs[i]);
+    }
+    free(imgs);
+    const char *roots[2] = { nv_home(), nv_config_dir() };
+    for (int i = 0; i < 2; i++) {
+        if (!path_safe_to_wipe(roots[i])) {
+            fprintf(stderr, "nanovm: refusing to erase suspicious path '%s'\n", roots[i]);
+            rc = 1;
+            continue;
+        }
+        printf("Erasing %s ...\n", roots[i]);
+        if (nv_wipe_tree(roots[i]) != 0) rc = 1;
+    }
+    if (rc == 0) {
+        printf("All NanoVM data erased. The binaries are still installed;\n"
+               "remove them with `nanovm uninstall` or `make uninstall`.\n"
+               "Fresh data/config dirs are recreated on next use.\n");
+    }
+    return rc;
+}
+
+static int cmd_wipe(int argc, char **argv) {
+    if (has_flag(argc, argv, "--all", NULL)) return wipe_all_data(argc, argv);
+    if (has_flag(argc, argv, "--vms", "--all-vms")) {
+        if (!confirm_bulk(argc, argv, "every VM (disks, snapshots and logs; images are kept)"))
+            return 1;
+        return nv_vm_wipe_all_vms();
+    }
+    const char *vm = first_positional(argc, argv, 2);
+    if (!vm) {
+        fprintf(stderr, "usage: nanovm wipe <vm> [-f] | nanovm wipe --vms [--yes] | nanovm wipe --all [--yes]\n");
+        return 2;
+    }
+    if (reject_extra("wipe", second_positional(argc, argv, 2))) return 2;
+    return nv_vm_wipe(vm, has_flag(argc, argv, "-f", "--force"));
+}
+
+static int cmd_uninstall(int argc, char **argv) {
+    int purge = has_flag(argc, argv, "--purge", "--with-data");
+    if (purge) {
+        if (wipe_all_data(argc, argv) != 0) return 1;
+    } else {
+        /* Stop (never delete) running VMs + the proxy first, so no
+         * Firecracker/proxy is orphaned by removing the binaries.
+         * All data stays put: reinstalling NanoVM resumes the VMs. */
+        nv_proxy_stop();
+        char **names = NULL;
+        int n = nv_vm_list_names(&names);
+        for (int i = 0; i < n; i++) {
+            if (nv_vm_running_pid(names[i])) nv_vm_stop(names[i], 0);
+            free(names[i]);
+        }
+        free(names);
+    }
+
+    char exepath[PATH_MAX];
+    ssize_t en = readlink("/proc/self/exe", exepath, sizeof(exepath) - 1);
+    if (en <= 0) {
+        fprintf(stderr, "nanovm: cannot locate this executable to remove it\n");
+        return 1;
+    }
+    exepath[en] = '\0';
+    char *slash = strrchr(exepath, '/');
+    const char *dirbase = slash ? slash + 1 : exepath;
+    /* Only self-remove from an installed layout (<prefix>/bin/nanovm).
+     * A repo build (./nanovm) is removed with `make uninstall` /
+     * `make clean`, and we must not surprise-delete the dev binary. */
+    if (!slash || strcmp(dirbase, "nanovm") != 0) {
+        printf("This nanovm is not in an installed <prefix>/bin layout, so no binaries were removed.\n"
+               "From the repo:  make uninstall        (removes $(PREFIX)/bin binaries; data kept)\n"
+               "                make purge            (binaries + all data erased)\n"
+               "Or remove by hand: %s (+ nanovm-bridge/nanovm-share next to it)\n", exepath);
+        return 0;
+    }
+    *slash = '\0'; /* exepath is now the bin dir */
+    char sibling[PATH_MAX];
+    snprintf(sibling, sizeof(sibling), "%s/nanovm-bridge", exepath);
+    if (unlink(sibling) == 0) printf("Removed %s\n", sibling);
+    snprintf(sibling, sizeof(sibling), "%s/nanovm-share", exepath);
+    if (unlink(sibling) == 0) printf("Removed %s\n", sibling);
+    snprintf(sibling, sizeof(sibling), "%s/nanovm", exepath);
+    if (unlink(sibling) != 0) {
+        fprintf(stderr, "nanovm: failed to remove %s: %s\n", sibling, strerror(errno));
+        return 1;
+    }
+    printf("Removed %s (and guest agents next to it)\n", sibling);
+    if (!purge)
+        printf("VMs/images/config kept at:\n  %s\n  %s\n"
+               "Erase them any time with a NanoVM build: `nanovm wipe --all --yes`,\n"
+               "or delete those two directories by hand.\n",
+               nv_home(), nv_config_dir());
+    printf("Firecracker is a separate binary and was NOT removed (see `nanovm doctor`).\n");
+    return 0;
+}
+
 static int cmd_run_create(int argc, char **argv, int is_create) {
     NvRunOpts opts;
     memset(&opts, 0, sizeof(opts));
@@ -255,6 +526,18 @@ static int cmd_run_create(int argc, char **argv, int is_create) {
         fprintf(stderr, "usage: nanovm %s [--name NAME] [--cpus N] [--memory MB] <image>\n",
                 is_create ? "create" : "run");
         return 2;
+    }
+    {
+        const char *extra = second_positional(argc, argv, 2);
+        if (extra) {
+            fprintf(stderr,
+                    "nanovm: %s: unexpected argument '%s'. NanoVM takes only <image> —\n"
+                    "there is no guest-command argument (no `exec` yet). To run a guest\n"
+                    "command: use `nanovm run -i` interactively, or on tap-mode VMs\n"
+                    "`nanovm ssh <vm>` with a raw ssh command.\n",
+                    is_create ? "create" : "run", extra);
+            return 2;
+        }
     }
     if (interactive && detach) {
         fprintf(stderr, "nanovm run: -i and -d conflict\n");
@@ -291,6 +574,14 @@ static int cmd_run_create(int argc, char **argv, int is_create) {
         if (*opts.tap) snprintf(c.tap, sizeof(c.tap), "%s", opts.tap);
         snprintf(c.name, sizeof(c.name), "%s", name);
         snprintf(c.image, sizeof(c.image), "%s", image);
+        {
+            char verr[512];
+            if (nv_config_validate(&c, idir, 1, verr, sizeof(verr), NULL) != 0) {
+                fprintf(stderr, "nanovm: image '%s': %s\n", image, verr);
+                free(iconf); free(idir);
+                return 1;
+            }
+        }
         /* Print the exact Firecracker plan. */
         {
             char *idir2 = idir;
@@ -326,7 +617,16 @@ static int cmd_run_create(int argc, char **argv, int is_create) {
     }
     if (nv_vm_create(name, image, &opts) != 0) return 1;
     if (is_create) return 0;
-    return nv_vm_start(name, interactive, 0);
+    {
+        int src = nv_vm_start(name, interactive, 0);
+        if (src != 0)
+            fprintf(stderr,
+                    "nanovm: VM '%s' was created but not started — it remains on disk, stopped.\n"
+                    "Fix the problem above, then start the SAME VM with: nanovm start %s\n"
+                    "(Re-running `nanovm run --name %s ...` will fail: that name now exists.)\n",
+                    name, name, name);
+        return src;
+    }
 }
 
 static int cmd_preset(int argc, char **argv) {
@@ -362,8 +662,8 @@ static int cmd_preset(int argc, char **argv) {
         return nv_preset_export(argv[3], argv[4]);
     }
     if (arg_is(sub, "rm") || arg_is(sub, "remove") || arg_is(sub, "rmi")) {
-        if (argc < 4) { fprintf(stderr, "usage: nanovm preset rm <name>\n"); return 2; }
-        return nv_preset_remove(argv[3]);
+        if (argc < 4) { fprintf(stderr, "usage: nanovm preset rm <name> [--wipe]\n"); return 2; }
+        return nv_preset_remove(argv[3], has_flag(argc, argv, "--wipe", NULL));
     }
     fprintf(stderr, "nanovm preset: unknown subcommand '%s'\n", sub);
     return 2;
@@ -386,6 +686,10 @@ static int cmd_snapshot(int argc, char **argv) {
     if (arg_is(sub, "rm") || arg_is(sub, "delete")) {
         if (argc < 5) { fprintf(stderr, "usage: nanovm snapshot rm <vm> <snap>\n"); return 2; }
         return nv_vm_snapshot_delete(argv[3], argv[4]);
+    }
+    if (arg_is(sub, "fork")) {
+        if (argc < 6) { fprintf(stderr, "usage: nanovm snapshot fork <vm> <snap> <new-vm>\n"); return 2; }
+        return nv_vm_snapshot_fork(argv[3], argv[4], argv[5]);
     }
     if (arg_is(sub, "restore")) {
         if (argc < 5) { fprintf(stderr, "usage: nanovm snapshot restore <vm> <snap> [--as NAME]\n"); return 2; }
@@ -427,7 +731,7 @@ static void print_completion(void) {
 "_nanovm() {\n"
 "  local cur prev\n"
 "  cur=\"${COMP_WORDS[COMP_CWORD]}\"\n"
-"  COMPREPLY=( $(compgen -W \"preset images import pull run create start stop restart kill ps rm clone inspect logs console ssh snapshot proxy net tui doctor completion --help --version\" -- \"$cur\") )\n"
+"  COMPREPLY=( $(compgen -W \"preset images import pull run create start stop restart kill ps rm wipe erase uninstall clone inspect logs console ssh share snapshot proxy net tui doctor completion --help --version\" -- \"$cur\") )\n"
 "}\n"
 "complete -F _nanovm nanovm\n", stdout);
 }
@@ -478,14 +782,23 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (arg_is(cmd, "rmi")) {
-        if (argc < 3) { fprintf(stderr, "usage: nanovm rmi <image>\n"); return 2; }
-        return nv_preset_remove(argv[2]);
+        if (argc < 3) { fprintf(stderr, "usage: nanovm rmi <image> [--wipe]\n"); return 2; }
+        return nv_preset_remove(argv[2], has_flag(argc, argv, "--wipe", NULL));
     }
+    if (arg_is(cmd, "wipe") || arg_is(cmd, "erase")) return cmd_wipe(argc, argv);
+    if (arg_is(cmd, "uninstall")) return cmd_uninstall(argc, argv);
     if (arg_is(cmd, "run")) return cmd_run_create(argc, argv, 0);
     if (arg_is(cmd, "create")) return cmd_run_create(argc, argv, 1);
     if (arg_is(cmd, "start")) {
         const char *n = first_positional(argc, argv, 2);
         if (!n) { fprintf(stderr, "usage: nanovm start <vm>\n"); return 2; }
+        if (reject_extra("start", second_positional(argc, argv, 2))) return 2;
+        if (has_flag(argc, argv, "--net", NULL) || has_flag(argc, argv, "--cpus", NULL) ||
+            has_flag(argc, argv, "--memory", NULL) || has_flag(argc, argv, "--name", NULL)) {
+            fprintf(stderr, "nanovm: warning: --net/--cpus/--memory/--name are create-time options and are "
+                            "IGNORED by start (the VM keeps its vm.conf values).\n"
+                            "To change them: nanovm rm %s, then nanovm run with the new options.\n", n);
+        }
         int inter = has_flag(argc, argv, "-i", "--interactive");
         int dry = has_flag(argc, argv, "--dry-run", NULL);
         return nv_vm_start(n, inter, dry);
@@ -493,16 +806,19 @@ int main(int argc, char **argv) {
     if (arg_is(cmd, "stop")) {
         const char *n = first_positional(argc, argv, 2);
         if (!n) { fprintf(stderr, "usage: nanovm stop <vm>\n"); return 2; }
+        if (reject_extra("stop", second_positional(argc, argv, 2))) return 2;
         return nv_vm_stop(n, has_flag(argc, argv, "--force", "-f"));
     }
     if (arg_is(cmd, "kill")) {
         const char *n = first_positional(argc, argv, 2);
         if (!n) { fprintf(stderr, "usage: nanovm kill <vm>\n"); return 2; }
+        if (reject_extra("kill", second_positional(argc, argv, 2))) return 2;
         return nv_vm_kill(n);
     }
     if (arg_is(cmd, "restart")) {
         const char *n = first_positional(argc, argv, 2);
         if (!n) { fprintf(stderr, "usage: nanovm restart <vm>\n"); return 2; }
+        if (reject_extra("restart", second_positional(argc, argv, 2))) return 2;
         return nv_vm_restart(n);
     }
     if (arg_is(cmd, "ps")) {
@@ -510,31 +826,46 @@ int main(int argc, char **argv) {
     }
     if (arg_is(cmd, "rm")) {
         const char *n = first_positional(argc, argv, 2);
-        if (!n) { fprintf(stderr, "usage: nanovm rm [-f] <vm>\n"); return 2; }
+        if (!n) { fprintf(stderr, "usage: nanovm rm [-f] [--wipe] <vm>\n"); return 2; }
+        if (reject_extra("rm", second_positional(argc, argv, 2))) return 2;
+        if (has_flag(argc, argv, "--wipe", NULL))
+            return nv_vm_wipe(n, has_flag(argc, argv, "-f", "--force"));
         return nv_vm_remove(n, has_flag(argc, argv, "-f", "--force"));
     }
-    if (arg_is(cmd, "clone") || arg_is(cmd, "cp")) {
+    if (arg_is(cmd, "cp")) {
+        /* Docker's cp copies FILES; NanoVM's file copy is `share`.
+         * (This used to alias whole-VM clone — a trap.) */
+        fprintf(stderr,
+                "nanovm: `cp` is not whole-VM clone. To copy files: nanovm share push|pull <vm> ...\n"
+                "To copy a whole VM: nanovm clone <vm> <new-name>\n");
+        return 2;
+    }
+    if (arg_is(cmd, "clone")) {
         if (argc < 4) { fprintf(stderr, "usage: nanovm clone <vm> <new-name>\n"); return 2; }
         return nv_vm_clone(argv[2], argv[3]);
     }
     if (arg_is(cmd, "inspect")) {
         const char *n = first_positional(argc, argv, 2);
         if (!n) { fprintf(stderr, "usage: nanovm inspect <vm|image>\n"); return 2; }
+        if (reject_extra("inspect", second_positional(argc, argv, 2))) return 2;
         return nv_vm_inspect(n);
     }
     if (arg_is(cmd, "logs")) {
         const char *n = first_positional(argc, argv, 2);
         if (!n) { fprintf(stderr, "usage: nanovm logs [-f] <vm>\n"); return 2; }
+        if (reject_extra("logs", second_positional(argc, argv, 2))) return 2;
         return nv_vm_logs(n, has_flag(argc, argv, "-f", "--follow"));
     }
     if (arg_is(cmd, "console") || arg_is(cmd, "attach")) {
         const char *n = first_positional(argc, argv, 2);
         if (!n) { fprintf(stderr, "usage: nanovm console <vm>\n"); return 2; }
+        if (reject_extra("console", second_positional(argc, argv, 2))) return 2;
         return nv_vm_console(n);
     }
     if (arg_is(cmd, "ssh")) {
         const char *n = first_positional(argc, argv, 2);
         if (!n) { fprintf(stderr, "usage: nanovm ssh <vm>\n"); return 2; }
+        if (reject_extra("ssh", second_positional(argc, argv, 2))) return 2;
         return nv_vm_ssh(n);
     }
     if (arg_is(cmd, "share")) {

@@ -5,6 +5,9 @@ CC      ?= cc
 CFLAGS  ?= -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -Wno-unused-parameter -Wno-format-truncation
 LDFLAGS ?=
 PREFIX  ?= $(HOME)/.local
+DESTDIR ?=
+# Guest agents honor extra flags (e.g. hardening) via CPPFLAGS/LDFLAGS.
+GUEST_CFLAGS ?= -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -Wno-format-truncation
 
 SRC := src/main.c src/util.c src/preset.c src/fc.c src/vm.c src/proxy.c src/tui.c
 HDR := src/util.h src/preset.h src/fc.h src/vm.h src/proxy.h src/tui.h
@@ -19,22 +22,38 @@ nanovm: $(OBJ)
 # nanovm-bridge (TCP loopback -> vsock host proxy) and nanovm-share
 # (on-demand host<->guest file transfer). Static if libc supports it.
 guest/nanovm-bridge: guest/nanovm-bridge.c
-	$(CC) -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -Wno-format-truncation -static -o $@ $< 2>/dev/null || \
-	$(CC) -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -Wno-format-truncation -o $@ $<
+	$(CC) $(GUEST_CFLAGS) $(CPPFLAGS) -static -o $@ $< $(LDFLAGS) 2>/dev/null || \
+	$(CC) $(GUEST_CFLAGS) $(CPPFLAGS) -o $@ $< $(LDFLAGS)
 
 guest/nanovm-share: guest/nanovm-share.c
-	$(CC) -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -Wno-format-truncation -static -o $@ $< 2>/dev/null || \
-	$(CC) -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -Wno-format-truncation -o $@ $<
+	$(CC) $(GUEST_CFLAGS) $(CPPFLAGS) -static -o $@ $< $(LDFLAGS) 2>/dev/null || \
+	$(CC) $(GUEST_CFLAGS) $(CPPFLAGS) -o $@ $< $(LDFLAGS)
 
 %.o: %.c $(HDR)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 install: all
-	mkdir -p $(PREFIX)/bin
-	install -m 0755 nanovm $(PREFIX)/bin/nanovm
-	install -m 0755 guest/nanovm-bridge $(PREFIX)/bin/nanovm-bridge
-	install -m 0755 guest/nanovm-share $(PREFIX)/bin/nanovm-share
-	@echo "Installed to $(PREFIX)/bin/nanovm (+ guest bridge/share agents)"
+	mkdir -p "$(DESTDIR)$(PREFIX)/bin"
+	install -m 0755 nanovm "$(DESTDIR)$(PREFIX)/bin/nanovm"
+	install -m 0755 guest/nanovm-bridge "$(DESTDIR)$(PREFIX)/bin/nanovm-bridge"
+	install -m 0755 guest/nanovm-share "$(DESTDIR)$(PREFIX)/bin/nanovm-share"
+	@echo "Installed to $(DESTDIR)$(PREFIX)/bin/nanovm (+ guest bridge/share agents)"
+
+# Remove the installed binaries only. VM/image/config data is KEPT
+# (reinstalling NanoVM later resumes the same permanent VMs).
+# Erase data too with: make purge   (or: nanovm wipe --all --yes)
+uninstall:
+	rm -f "$(DESTDIR)$(PREFIX)/bin/nanovm" "$(DESTDIR)$(PREFIX)/bin/nanovm-bridge" \
+	      "$(DESTDIR)$(PREFIX)/bin/nanovm-share"
+	@echo "Uninstalled NanoVM binaries from $(DESTDIR)$(PREFIX)/bin"
+	@echo "Data kept in $${NANOVM_HOME:-$$HOME/.local/share/nanovm} and $${NANOVM_CONFIG:-$$HOME/.config/nanovm}"
+	@echo "Erase it with: make purge   (or: nanovm wipe --all --yes, before uninstalling)"
+
+# Binaries + ALL data (stops VMs/proxy, secure-erases disks/snapshots/
+# images/secrets). Goes through scripts/uninstall.sh, which honors
+# NANOVM_HOME/NANOVM_CONFIG from the environment.
+purge:
+	./scripts/uninstall.sh --prefix "$(PREFIX)" --with-data --yes
 
 test: all
 	./tests/run_tests.sh
@@ -48,4 +67,4 @@ dist-clean:
 clean:
 	rm -f $(OBJ) nanovm guest/nanovm-bridge guest/nanovm-share
 
-.PHONY: all install test release dist-clean clean
+.PHONY: all install uninstall purge test release dist-clean clean

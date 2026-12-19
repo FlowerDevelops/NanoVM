@@ -1,7 +1,9 @@
 #define _GNU_SOURCE 1
 #include "preset.h"
 #include "util.h"
+#include "vm.h" /* nv_vm_detach_from_image / nv_vm_list_names (preset rm) */
 
+#include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -104,6 +106,60 @@ void nv_config_resolve(const char *bundle_dir, const char *field, char *out, siz
     snprintf(out, outsz, "%s/%s", bundle_dir, field);
 }
 
+/* tap/host_ip/guest_ip/ssh_user end up as argv to sudo ip / ssh on the
+ * host, so a crafted preset must not be able to smuggle options
+ * (leading '-') or arbitrary strings into them. */
+static int valid_tap_name(const char *s) {
+    size_t n = strlen(s);
+    if (n == 0 || n > 15 || s[0] == '-' || s[0] == '.') return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (!(isalnum(ch) || ch == '_' || ch == '.' || ch == '-')) return 0;
+    }
+    return 1;
+}
+
+static int valid_ip_literal(const char *s) {
+    if (!s || !*s || s[0] == '-') return 0;
+    if (strchr(s, ':')) { /* IPv6-ish [addr][/prefix][%zone] */
+        for (const char *p = s; *p; p++) {
+            unsigned char ch = (unsigned char)*p;
+            if (!(isxdigit(ch) || ch == ':' || ch == '.' || ch == '/' || ch == '%')) return 0;
+        }
+        return 1;
+    }
+    /* IPv4 dotted quad, optional /prefix (0..32). */
+    char buf[64];
+    if (strlen(s) >= sizeof(buf)) return 0;
+    snprintf(buf, sizeof(buf), "%s", s);
+    char *slash = strchr(buf, '/');
+    if (slash) {
+        char *pstr = slash + 1;
+        *slash = '\0';
+        char *end = NULL;
+        long pfx = strtol(pstr, &end, 10);
+        if (end == pstr || *end || pfx < 0 || pfx > 32) return 0;
+    }
+    int parts = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, ".", &save); tok; tok = strtok_r(NULL, ".", &save)) {
+        char *end = NULL;
+        long v = strtol(tok, &end, 10);
+        if (end == tok || *end || v < 0 || v > 255) return 0;
+        parts++;
+    }
+    return parts == 4;
+}
+
+static int valid_ssh_user(const char *s) {
+    if (!s || !*s) return 0;
+    unsigned char first = (unsigned char)s[0];
+    if (!(isalpha(first) || first == '_')) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+        if (!(isalnum(*p) || *p == '_' || *p == '-')) return 0;
+    return 1;
+}
+
 int nv_config_validate(const NvConfig *c, const char *bundle_dir, int require_files,
                        char *err, size_t errsz, int *warnings) {
     int w = 0;
@@ -129,6 +185,25 @@ int nv_config_validate(const NvConfig *c, const char *bundle_dir, int require_fi
     }
     if (strcmp(c->net, "proxy") == 0 && !*c->tap) {
         snprintf(err, errsz, "net=proxy requires tap= (host side of host<->guest link)"); return -1;
+    }
+    if (strcmp(c->net, "tap") == 0 && !*c->tap) {
+        snprintf(err, errsz, "net=tap requires tap= (host side of host<->guest link)"); return -1;
+    }
+    if (*c->tap && !valid_tap_name(c->tap)) {
+        snprintf(err, errsz, "invalid tap= '%s' (interface name: letters/digits/_ . - , max 15 chars, no leading '-')", c->tap);
+        return -1;
+    }
+    if (*c->host_ip && !valid_ip_literal(c->host_ip)) {
+        snprintf(err, errsz, "invalid host_ip= '%s' (expected an IP literal, optionally CIDR like 172.31.0.1/24)", c->host_ip);
+        return -1;
+    }
+    if (*c->guest_ip && !valid_ip_literal(c->guest_ip)) {
+        snprintf(err, errsz, "invalid guest_ip= '%s' (expected an IP literal, optionally CIDR)", c->guest_ip);
+        return -1;
+    }
+    if (*c->ssh_user && !valid_ssh_user(c->ssh_user)) {
+        snprintf(err, errsz, "invalid ssh_user= '%s'", c->ssh_user);
+        return -1;
     }
     if (require_files) {
         char p[1024];
@@ -217,24 +292,23 @@ static int copy_ref(const char *srcdir, const char *field, const char *destdir,
         fprintf(stderr, "nanovm: referenced file not found: %s\n", src);
         return -1;
     }
+    /* Security: the destination is ALWAYS destdir/<basename>. A field
+     * like rootfs=../../../.bashrc previously wrote the copy outside
+     * the image store, and an absolute field could vacuum any readable
+     * host file into the image. Relative-with-.. and absolute fields
+     * in an imported preset.conf are rejected outright. */
+    if (field[0] == '/' || strcmp(field, "..") == 0 ||
+        strncmp(field, "../", 3) == 0 || strstr(field, "/../") != NULL ||
+        (strlen(field) >= 3 && strcmp(field + strlen(field) - 3, "/..") == 0)) {
+        fprintf(stderr,
+                "nanovm: preset.conf references '%s' outside its own folder; refusing to import.\n"
+                "kernel=/initrd=/rootfs= must be plain relative paths inside the preset folder.\n", field);
+        return -1;
+    }
     const char *base = base_name_of(field);
-    /* If the file already lives inside srcdir under its relative path, keep
-     * that relative path; otherwise store it flat by basename. */
     char dst[1024];
-    if (field[0] != '/') {
-        snprintf(new_field, newsz, "%s", field);
-        snprintf(dst, sizeof(dst), "%s/%s", destdir, field);
-    } else {
-        snprintf(new_field, newsz, "%s", base);
-        snprintf(dst, sizeof(dst), "%s/%s", destdir, base);
-    }
-    /* Ensure parent dirs for nested relative paths. */
-    {
-        char tmp[1024];
-        snprintf(tmp, sizeof(tmp), "%s", dst);
-        char *slash = strrchr(tmp, '/');
-        if (slash) { *slash = '\0'; nv_mkdir_p(tmp); }
-    }
+    snprintf(new_field, newsz, "%s", base);
+    snprintf(dst, sizeof(dst), "%s/%s", destdir, base);
     if (nv_copy_file(src, dst) != 0) {
         fprintf(stderr, "nanovm: failed to copy %s -> %s\n", src, dst);
         return -1;
@@ -301,8 +375,10 @@ int nv_preset_import(const char *srcdir, const char *name_override, int allow_mi
             if (!strcmp(n, "secrets.conf") || !strcmp(n, "proxy.conf")) continue;
             char *s = nv_path_join(use_dir, n);
             char *t = nv_path_join(destdir, n);
-            struct stat st;
-            if (stat(s, &st) == 0 && S_ISREG(st.st_mode)) {
+            struct stat lst;
+            /* lstat: a symlinked extra file (e.g. -> ~/.ssh/id_rsa) is
+             * skipped, never followed into the image. */
+            if (lstat(s, &lst) == 0 && S_ISREG(lst.st_mode)) {
                 /* Skip files already copied as kernel/initrd/rootfs. */
                 const char *b = base_name_of(n);
                 int already = (!strcmp(b, base_name_of(nk)) && *nk) ||
@@ -344,7 +420,31 @@ int nv_preset_export(const char *name, const char *destdir) {
     return 0;
 }
 
-int nv_preset_remove(const char *name) {
+int nv_preset_list_names(char ***names_out) {
+    *names_out = NULL;
+    char *dir = nv_images_dir();
+    nv_mkdir_p(dir);
+    DIR *d = opendir(dir);
+    if (!d) { free(dir); return 0; }
+    char **names = NULL;
+    size_t n = 0, cap = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char *full = nv_path_join(dir, e->d_name);
+        if (nv_is_dir(full)) {
+            if (n == cap) { cap = cap ? cap * 2 : 16; names = nv_xrealloc(names, cap * sizeof(*names)); }
+            names[n++] = nv_xstrdup(e->d_name);
+        }
+        free(full);
+    }
+    closedir(d);
+    free(dir);
+    *names_out = names;
+    return (int)n;
+}
+
+int nv_preset_remove(const char *name, int wipe) {
     if (!nv_valid_name(name)) { fprintf(stderr, "nanovm: invalid name '%s'\n", name); return 1; }
     char *dir = nv_image_dir(name);
     if (!nv_is_dir(dir)) {
@@ -352,8 +452,34 @@ int nv_preset_remove(const char *name) {
         free(dir);
         return 1;
     }
-    int rc = nv_remove_tree(dir);
-    if (rc == 0) printf("Removed image '%s'\n", name);
+    /* Permanence: VMs created from this image must keep working after
+     * it is gone. Localize their kernel/initrd copies first (older VMs
+     * may still reference the image), then tell the user they remain. */
+    {
+        char **vms = NULL;
+        int nv2 = nv_vm_list_names(&vms);
+        int using = 0;
+        for (int i = 0; i < nv2; i++) {
+            NvConfig vc;
+            char vdir[1024];
+            if (nv_vm_load(vms[i], &vc, vdir, sizeof(vdir)) == 0 &&
+                strcmp(vc.image, name) == 0) {
+                using++;
+                if (nv_vm_detach_from_image(vms[i]) != 0)
+                    fprintf(stderr,
+                            "nanovm: warning: VM '%s' still references files in image '%s' "
+                            "that could not be copied; it may not start after this removal.\n",
+                            vms[i], name);
+            }
+            free(vms[i]);
+        }
+        free(vms);
+        if (using > 0)
+            printf("Note: %d VM(s) created from '%s' keep their own disk+kernel copies and remain runnable.\n",
+                   using, name);
+    }
+    int rc = wipe ? nv_wipe_tree(dir) : nv_remove_tree(dir);
+    if (rc == 0) printf("%s image '%s'\n", wipe ? "Erased" : "Removed", name);
     else fprintf(stderr, "nanovm: failed to remove %s\n", dir);
     free(dir);
     return rc ? 1 : 0;

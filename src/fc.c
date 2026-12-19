@@ -282,6 +282,7 @@ int fc_launch(const char *vmname, const char *vmdir, const char *sockpath,
         /* Child: become the Firecracker process, detached from our session
          * so the VM survives this nanovm invocation exiting (docker -d). */
         setsid();
+        umask(0077); /* fc.sock and serial.log are owner-only */
         if (interactive) {
             dup2(pty_slave, STDIN_FILENO);
             dup2(pty_slave, STDOUT_FILENO);
@@ -293,7 +294,7 @@ int fc_launch(const char *vmname, const char *vmdir, const char *sockpath,
             if (devnull >= 0) dup2(devnull, STDIN_FILENO);
             char logpath[1024];
             snprintf(logpath, sizeof(logpath), "%s/serial.log", vmdir);
-            int logfd = open(logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+            int logfd = open(logpath, O_WRONLY | O_CREAT | O_APPEND, 0600);
             if (logfd >= 0) {
                 dup2(logfd, STDOUT_FILENO);
                 dup2(logfd, STDERR_FILENO);

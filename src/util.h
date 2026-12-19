@@ -37,8 +37,18 @@ int nv_copy_file(const char *src, const char *dst);
 /* Recursive copy of regular files/dirs. Skips runtime/secret files. */
 int nv_copy_tree(const char *src, const char *dst);
 int nv_remove_tree(const char *path);
+/* Secure erase: overwrite every regular file's allocated extents with
+ * zeros + fsync, then remove the tree. Symlinks are unlinked, never
+ * followed. 0 on success. (Best effort: SSDs/CoW filesystems and
+ * snapshots taken outside NanoVM are outside this guarantee.) */
+int nv_wipe_tree(const char *path);
+int nv_wipe_file(const char *path);
+int nv_fsync_dir(const char *path);
 
 int nv_pid_alive(pid_t pid);
+/* 1 if /proc/<pid>/cmdline contains both substrings (NULL = skip that
+ * one). Used to avoid killing a recycled pid after a host reboot. */
+int nv_pid_cmdline_has(pid_t pid, const char *needle_a, const char *needle_b);
 int nv_valid_name(const char *s);
 char *nv_trim(char *s); /* in-place trim, returns pointer inside s */
 void nv_lower(char *s);
