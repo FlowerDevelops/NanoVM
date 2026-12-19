@@ -1,0 +1,9 @@
+/nanovm
+/dist/
+guest/nanovm-bridge
+src/*.o
+.script-test-*
+/.client-secrets
+presets/*/vmlinux
+presets/*/rootfs.ext4
+presets/*/initrd

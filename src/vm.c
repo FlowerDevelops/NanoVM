@@ -1,0 +1,1407 @@
+#define _GNU_SOURCE 1
+#include "vm.h"
+#include "fc.h"
+#include "util.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+static int cmp_str(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+int nv_vm_list_names(char ***names_out) {
+    *names_out = NULL;
+    char *dir = nv_vms_dir();
+    nv_mkdir_p(dir);
+    DIR *d = opendir(dir);
+    if (!d) { free(dir); return 0; }
+    char **names = NULL;
+    size_t n = 0, cap = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char *full = nv_path_join(dir, e->d_name);
+        if (nv_is_dir(full)) {
+            if (n == cap) { cap = cap ? cap * 2 : 16; names = nv_xrealloc(names, cap * sizeof(*names)); }
+            names[n++] = nv_xstrdup(e->d_name);
+        }
+        free(full);
+    }
+    closedir(d);
+    free(dir);
+    if (n > 1) qsort(names, n, sizeof(*names), cmp_str);
+    *names_out = names;
+    return (int)n;
+}
+
+int nv_vm_load(const char *name, NvConfig *cfg_out, char *vmdir_out, size_t vmdirsz) {
+    if (!nv_valid_name(name)) return -1;
+    char *dir = nv_vm_dir(name);
+    if (vmdir_out) snprintf(vmdir_out, vmdirsz, "%s", dir);
+    char *conf = nv_path_join(dir, "vm.conf");
+    int rc = nv_config_parse_file(conf, cfg_out);
+    free(conf); free(dir);
+    return rc;
+}
+
+static void pid_sock_paths(const char *vmdir, char *pidpath, size_t ppsz,
+                           char *sockpath, size_t spsz) {
+    snprintf(pidpath, ppsz, "%s/fc.pid", vmdir);
+    snprintf(sockpath, spsz, "%s/fc.sock", vmdir);
+}
+
+int nv_vm_running_pid(const char *name) {
+    NvConfig c;
+    char vmdir[1024], pidpath[1024], sockpath[1024];
+    if (nv_vm_load(name, &c, vmdir, sizeof(vmdir)) != 0) return 0;
+    pid_sock_paths(vmdir, pidpath, sizeof(pidpath), sockpath, sizeof(sockpath));
+    char *data = NULL;
+    if (nv_read_file(pidpath, &data, NULL) != 0) return 0;
+    pid_t pid = (pid_t)atoi(data);
+    free(data);
+    if (pid <= 0 || !nv_pid_alive(pid)) return 0;
+    if (!nv_exists(sockpath)) return 0;
+    return (int)pid;
+}
+
+int nv_vm_state(const char *name) {
+    NvConfig c;
+    char vmdir[1024];
+    if (nv_vm_load(name, &c, vmdir, sizeof(vmdir)) != 0) return -1;
+    return nv_vm_running_pid(name) ? 1 : 0;
+}
+
+static int write_pidfile(const char *vmdir, pid_t pid) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/fc.pid", vmdir);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%d\n", (int)pid);
+    return nv_write_file(path, buf);
+}
+static void clear_pidfile(const char *vmdir) {
+    char path[1024], sock[1024];
+    pid_sock_paths(vmdir, path, sizeof(path), sock, sizeof(sock));
+    unlink(path);
+    unlink(sock);
+}
+
+/* ---- vsock proxy: host UDS listener + guest bridge injection ---------- */
+
+static void vsock_uds_path(const char *vmdir, int proxy_port, char *out, size_t outsz) {
+    snprintf(out, outsz, "%s/vsock.sock_%d", vmdir, proxy_port);
+}
+
+/* Run argv, capture stdout+stderr merged. Returns exit status or -1. */
+static int run_capture(char *const argv[], char **out) {
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(pipefd[1], STDOUT_FILENO);
+        dup2(pipefd[1], STDERR_FILENO);
+        close(pipefd[0]); close(pipefd[1]);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(pipefd[1]);
+    size_t cap = 8192, len = 0;
+    char *buf = nv_xmalloc(cap + 1);
+    char tmp[4096];
+    ssize_t n;
+    while ((n = read(pipefd[0], tmp, sizeof(tmp))) > 0) {
+        if (len + (size_t)n > cap) { cap = (len + (size_t)n) * 2; buf = nv_xrealloc(buf, cap + 1); }
+        memcpy(buf + len, tmp, (size_t)n);
+        len += (size_t)n;
+    }
+    close(pipefd[0]);
+    buf[len] = '\0';
+    if (out) *out = buf; else free(buf);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static int debugfs_exists(const char *rootfs, const char *path) {
+    char cmd[1200];
+    snprintf(cmd, sizeof(cmd), "stat %s", path);
+    char *out = NULL;
+    char *argv[] = { "debugfs", "-R", cmd, (char *)rootfs, NULL };
+    int rc = run_capture(argv, &out);
+    int found = rc == 0 && out && strstr(out, "Inode:") != NULL;
+    free(out);
+    return found;
+}
+
+static char *find_guest_binary(const char *fname, const char *envname) {
+    const char *env = getenv(envname);
+    if (env && *env && access(env, X_OK) == 0) return nv_xstrdup(env);
+    char exepath[1024];
+    ssize_t n = readlink("/proc/self/exe", exepath, sizeof(exepath) - 1);
+    if (n > 0) {
+        exepath[n] = '\0';
+        char *slash = strrchr(exepath, '/');
+        if (slash) {
+            *slash = '\0';
+            char *cand = nv_path_join(exepath, fname);
+            if (access(cand, X_OK) == 0) return cand;
+            free(cand);
+        }
+    }
+    if (access(fname, X_OK) == 0) {
+        char buf[1200];
+        snprintf(buf, sizeof(buf), "./%s", fname);
+        return nv_xstrdup(buf);
+    }
+    {
+        char buf[1200];
+        snprintf(buf, sizeof(buf), "guest/%s", fname);
+        if (access(buf, X_OK) == 0) return nv_xstrdup(buf);
+    }
+    return NULL;
+}
+
+/* Inject bridge agent + systemd unit + apt/proxy env into a VM rootfs
+ * copy (via debugfs, no mounting/root needed). Best-effort: warns only. */
+static void guest_prep_vsock(const char *vmdir, const char *rootfs_path, int proxy_port) {
+    char *bridge = find_guest_binary("nanovm-bridge", "NANOVM_BRIDGE");
+    char *sharebin = find_guest_binary("nanovm-share", "NANOVM_SHARE");
+    if (!bridge) {
+        fprintf(stderr,
+                "nanovm: warning: net=vsock but nanovm-bridge binary not found.\n"
+                "Build it with `make` (guest/nanovm-bridge) or `make install` copies it\n"
+                "next to nanovm. The VM will boot, but guest internet via proxy won't work.\n");
+        free(sharebin);
+        return;
+    }
+    int need_status = !debugfs_exists(rootfs_path, "/var/lib/dpkg/status");
+    char svcpath[1024], svc2path[1024], aptpath[1024], profpath[1024], emptypath[1024], cmdpath[1024];
+    snprintf(svcpath, sizeof(svcpath), "%s/.bridge.service", vmdir);
+    snprintf(svc2path, sizeof(svc2path), "%s/.share.service", vmdir);
+    snprintf(aptpath, sizeof(aptpath), "%s/.aptproxy", vmdir);
+    snprintf(profpath, sizeof(profpath), "%s/.profileproxy", vmdir);
+    snprintf(emptypath, sizeof(emptypath), "%s/.empty", vmdir);
+    snprintf(cmdpath, sizeof(cmdpath), "%s/.debugfs-cmds", vmdir);
+
+    char svc[1024];
+    snprintf(svc, sizeof(svc),
+             "[Unit]\n"
+             "Description=NanoVM guest proxy bridge (guest TCP loopback to host vsock proxy)\n"
+             "After=network.target\n"
+             "\n"
+             "[Service]\n"
+             "ExecStart=/usr/local/bin/nanovm-bridge %d %d\n"
+             "Restart=always\n"
+             "\n"
+             "[Install]\n"
+             "WantedBy=multi-user.target\n", proxy_port, proxy_port);
+    char aptc[512];
+    snprintf(aptc, sizeof(aptc),
+             "Acquire::http::Proxy \"http://127.0.0.1:%d\";\n"
+             "Acquire::https::Proxy \"http://127.0.0.1:%d\";\n", proxy_port, proxy_port);
+    char prof[1024];
+    snprintf(prof, sizeof(prof),
+             "# NanoVM proxy (guest loopback -> vsock -> host MicroVM Proxy)\n"
+             "export http_proxy=http://127.0.0.1:%d\n"
+             "export https_proxy=http://127.0.0.1:%d\n"
+             "export HTTP_PROXY=http://127.0.0.1:%d\n"
+             "export HTTPS_PROXY=http://127.0.0.1:%d\n"
+             "export no_proxy=127.0.0.1,localhost,::1\n"
+             "export NO_PROXY=127.0.0.1,localhost,::1\n",
+             proxy_port, proxy_port, proxy_port, proxy_port);
+    nv_write_file(svcpath, svc);
+    nv_write_file(svc2path,
+                  "[Unit]\n"
+                  "Description=NanoVM guest folder-share agent (on-demand vsock file transfer)\n"
+                  "After=network.target\n"
+                  "\n"
+                  "[Service]\n"
+                  "ExecStart=/usr/local/bin/nanovm-share\n"
+                  "Restart=always\n"
+                  "\n"
+                  "[Install]\n"
+                  "WantedBy=multi-user.target\n");
+    nv_write_file(aptpath, aptc);
+    nv_write_file(profpath, prof);
+    nv_write_file(emptypath, "");
+
+    char cmds[8192];
+    snprintf(cmds, sizeof(cmds),
+             "write %s /usr/local/bin/nanovm-bridge\n"
+             "sif /usr/local/bin/nanovm-bridge mode 0100755\n"
+             "write %s /etc/systemd/system/nanovm-bridge.service\n"
+             "symlink /etc/systemd/system/multi-user.target.wants/nanovm-bridge.service /etc/systemd/system/nanovm-bridge.service\n"
+             "mkdir /etc/profile.d\n"
+             "write %s /etc/profile.d/nanovm-proxy.sh\n"
+             "write %s /etc/apt/apt.conf.d/95-nanovm-proxy\n"
+             "%s"
+             "write %s /var/lib/dpkg/status\n",
+             bridge, svcpath, profpath, aptpath,
+             need_status ? "" : "# dpkg status already present, left alone\n"
+                             "# (the following write is skipped by a flag file check below)\n",
+             emptypath);
+    /* Simpler and safe: only include the status write when it is missing. */
+    if (!need_status) {
+        /* Strip the trailing status write line we just appended. */
+        char *cut = strstr(cmds, emptypath);
+        if (cut) {
+            /* Find start of that line. */
+            char *line = cut;
+            while (line > cmds && line[-1] != '\n') line--;
+            *line = '\0';
+        }
+    }
+    if (sharebin) {
+        char extra[2048];
+        snprintf(extra, sizeof(extra),
+                 "write %s /usr/local/bin/nanovm-share\n"
+                 "sif /usr/local/bin/nanovm-share mode 0100755\n"
+                 "write %s /etc/systemd/system/nanovm-share.service\n"
+                 "symlink /etc/systemd/system/multi-user.target.wants/nanovm-share.service /etc/systemd/system/nanovm-share.service\n",
+                 sharebin, svc2path);
+        strncat(cmds, extra, sizeof(cmds) - strlen(cmds) - 1);
+    }
+    nv_write_file(cmdpath, cmds);
+
+    char *out = NULL;
+    char *argv[] = { "debugfs", "-w", "-f", cmdpath, (char *)rootfs_path, NULL };
+    int rc = run_capture(argv, &out);
+    unlink(svcpath); unlink(svc2path); unlink(aptpath); unlink(profpath); unlink(emptypath); unlink(cmdpath);
+    int ok = rc == 0 && debugfs_exists(rootfs_path, "/usr/local/bin/nanovm-bridge") &&
+             debugfs_exists(rootfs_path, "/etc/systemd/system/multi-user.target.wants/nanovm-bridge.service");
+    if (sharebin && ok)
+        ok = debugfs_exists(rootfs_path, "/etc/systemd/system/multi-user.target.wants/nanovm-share.service");
+    int had_share = sharebin != NULL;
+    free(bridge);
+    free(sharebin);
+    if (ok) {
+        printf("nanovm: guest vsock proxy bridge injected (guest 127.0.0.1:%d -> host proxy)\n",
+               proxy_port);
+        if (had_share) printf("nanovm: guest share agent injected (use `nanovm share push|pull|ls <vm> ...` on demand)\n");
+        if (need_status)
+            printf("nanovm: created missing /var/lib/dpkg/status (minimized image fix for apt)\n");
+    } else {
+        fprintf(stderr, "nanovm: warning: guest bridge injection failed:\n%s\n", out ? out : "(no output)");
+    }
+    free(out);
+}
+
+static int spawn_vsock_proxy(const char *vmdir, const NvConfig *c) {
+    if (strcmp(c->net, "vsock") != 0) return 0;
+    char udspath[1024];
+    vsock_uds_path(vmdir, c->proxy_port, udspath, sizeof(udspath));
+    unlink(udspath);
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) dup2(devnull, STDIN_FILENO);
+        char logpath[1024];
+        snprintf(logpath, sizeof(logpath), "%s/proxy.log", vmdir);
+        int logfd = open(logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (logfd >= 0) { dup2(logfd, STDOUT_FILENO); dup2(logfd, STDERR_FILENO); }
+        execl("/proc/self/exe", "nanovm", "proxy", "--uds", udspath, (char *)NULL);
+        execlp("nanovm", "nanovm", "proxy", "--uds", udspath, (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0) return -1;
+    char pidpath[1024];
+    snprintf(pidpath, sizeof(pidpath), "%s/proxy.pid", vmdir);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%d\n", (int)pid);
+    nv_write_file(pidpath, buf);
+    for (int i = 0; i < 30; i++) {
+        if (nv_exists(udspath)) return 0;
+        if (!nv_pid_alive(pid)) return -1;
+        usleep(100000);
+    }
+    return nv_exists(udspath) ? 0 : -1;
+}
+
+static void kill_vsock_proxy(const char *vmdir, const NvConfig *c) {
+    char pidpath[1024];
+    snprintf(pidpath, sizeof(pidpath), "%s/proxy.pid", vmdir);
+    char *data = NULL;
+    if (nv_read_file(pidpath, &data, NULL) == 0) {
+        pid_t pid = (pid_t)atoi(data);
+        free(data);
+        if (pid > 0 && nv_pid_alive(pid)) {
+            kill(pid, SIGTERM);
+            for (int i = 0; i < 20 && nv_pid_alive(pid); i++) usleep(100000);
+            if (nv_pid_alive(pid)) kill(pid, SIGKILL);
+        }
+    }
+    unlink(pidpath);
+    if (c && strcmp(c->net, "vsock") == 0) {
+        char udspath[1024];
+        vsock_uds_path(vmdir, c->proxy_port, udspath, sizeof(udspath));
+        unlink(udspath);
+    }
+}
+
+int nv_vm_create(const char *name, const char *image, const NvRunOpts *opts) {
+    if (!nv_valid_name(name)) {
+        fprintf(stderr, "nanovm: invalid VM name '%s'\n", name ? name : "");
+        return 1;
+    }
+    if (!nv_valid_name(image)) {
+        fprintf(stderr, "nanovm: invalid image name '%s'\n", image ? image : "");
+        return 1;
+    }
+    char *idir = nv_image_dir(image);
+    char *iconf = nv_path_join(idir, "preset.conf");
+    NvConfig c;
+    if (nv_config_parse_file(iconf, &c) != 0) {
+        fprintf(stderr, "nanovm: no such image '%s' (see `nanovm images`)\n", image);
+        free(iconf); free(idir);
+        return 1;
+    }
+    char err[512];
+    if (nv_config_validate(&c, idir, 1, err, sizeof(err), NULL) != 0) {
+        fprintf(stderr, "nanovm: image '%s': %s\n", image, err);
+        free(iconf); free(idir);
+        return 1;
+    }
+    if (opts) {
+        if (opts->vcpu > 0) c.vcpu = opts->vcpu;
+        if (opts->memory_mb > 0) c.memory_mb = opts->memory_mb;
+        if (*opts->net) snprintf(c.net, sizeof(c.net), "%s", opts->net);
+        if (*opts->tap) snprintf(c.tap, sizeof(c.tap), "%s", opts->tap);
+    }
+    /* Per-VM copies: kernel/initrd referenced in place from the image
+     * (kernel is read-only in practice), rootfs reflink-copied so the VM
+     * gets its own writable disk — the Docker image->container model. */
+    char srcroot[1024], dstroot[1024];
+    nv_config_resolve(idir, c.rootfs, srcroot, sizeof(srcroot));
+
+    char *vmdir = nv_vm_dir(name);
+    if (nv_exists(vmdir)) {
+        fprintf(stderr, "nanovm: VM '%s' already exists (%s)\n", name, vmdir);
+        free(iconf); free(idir); free(vmdir);
+        return 1;
+    }
+    if (nv_mkdir_p(vmdir) != 0) { free(iconf); free(idir); free(vmdir); return 1; }
+    snprintf(dstroot, sizeof(dstroot), "%s/rootfs.ext4", vmdir);
+    if (nv_copy_file(srcroot, dstroot) != 0) {
+        fprintf(stderr, "nanovm: failed to copy rootfs %s -> %s\n", srcroot, dstroot);
+        nv_remove_tree(vmdir);
+        free(iconf); free(idir); free(vmdir);
+        return 1;
+    }
+    if (strcmp(c.net, "vsock") == 0)
+        guest_prep_vsock(vmdir, dstroot, c.proxy_port);
+    /* Rewrite paths to this VM's own copies where applicable. */
+    snprintf(c.name, sizeof(c.name), "%s", name);
+    snprintf(c.image, sizeof(c.image), "%s", image);
+    { char now[40]; nv_now_iso(now, sizeof(now)); snprintf(c.created, sizeof(c.created), "%s", now); }
+    snprintf(c.rootfs, sizeof(c.rootfs), "%s", dstroot);
+    /* Kernel/initrd stay as absolute paths into the image so updating the
+     * image kernel is picked up; paths are resolved against idir below. */
+    {
+        char kresolved[1024];
+        nv_config_resolve(idir, c.kernel, kresolved, sizeof(kresolved));
+        snprintf(c.kernel, sizeof(c.kernel), "%s", kresolved);
+        if (*c.initrd) {
+            char iresolved[1024];
+            nv_config_resolve(idir, c.initrd, iresolved, sizeof(iresolved));
+            snprintf(c.initrd, sizeof(c.initrd), "%s", iresolved);
+        }
+    }
+    char *vconf = nv_path_join(vmdir, "vm.conf");
+    int rc = nv_config_write_file(vconf, &c);
+    free(vconf);
+    if (rc != 0) {
+        fprintf(stderr, "nanovm: failed to write vm.conf\n");
+        nv_remove_tree(vmdir);
+        free(iconf); free(idir); free(vmdir);
+        return 1;
+    }
+    printf("%s\n", name);
+    free(iconf); free(idir); free(vmdir);
+    return 0;
+}
+
+static void print_dry_run(const NvConfig *c, const char *vmdir) {
+    char rootfs[1024];
+    snprintf(rootfs, sizeof(rootfs), "%s/rootfs.ext4", vmdir);
+    const char *fcbin = "firecracker";
+    char *boot = fc_boot_source_json(c, vmdir);
+    char *mach = fc_machine_config_json(c);
+    char *drive = fc_drive_json(rootfs);
+    printf("# NanoVM dry run (nothing started)\n");
+    printf("# VM: %s  image: %s  vcpu=%d mem=%dMiB net=%s tap=%s\n",
+           c->name, c->image, c->vcpu, c->memory_mb, c->net, *c->tap ? c->tap : "-");
+    printf("$ %s --api-sock %s/fc.sock --id %s\n", fcbin, vmdir, c->name);
+    printf("PUT /boot-source %s\n", boot);
+    printf("PUT /machine-config %s\n", mach);
+    printf("PUT /drives/rootfs %s\n", drive);
+    if (strcmp(c->net, "vsock") == 0) {
+        char *vs = fc_vsock_json(vmdir);
+        printf("PUT /vsock %s\n", vs);
+        printf("# host proxy listens on %s/vsock.sock_%d (guest bridge -> vsock -> proxy)\n",
+               vmdir, c->proxy_port);
+        free(vs);
+    }
+    if ((strcmp(c->net, "proxy") == 0 || strcmp(c->net, "tap") == 0) && *c->tap) {
+        char *net = fc_network_json(c->tap);
+        printf("PUT /network-interfaces/eth0 %s\n", net);
+        free(net);
+    }
+    printf("PUT /actions {\"action_type\":\"InstanceStart\"}\n");
+    free(boot); free(mach); free(drive);
+}
+
+int nv_vm_start(const char *name, int interactive, int dry_run) {
+    NvConfig c;
+    char vmdir[1024];
+    if (nv_vm_load(name, &c, vmdir, sizeof(vmdir)) != 0) {
+        fprintf(stderr, "nanovm: no such VM '%s'\n", name);
+        return 1;
+    }
+    if (dry_run) { print_dry_run(&c, vmdir); return 0; }
+    if (nv_vm_running_pid(name)) {
+        fprintf(stderr, "nanovm: VM '%s' is already running (pid %d)\n",
+                name, nv_vm_running_pid(name));
+        return 1;
+    }
+    char *fcbin = nv_firecracker_path();
+    if (!nv_is_exec(fcbin)) {
+        fprintf(stderr, "nanovm: firecracker binary not found (looked for: %s)\n", fcbin);
+        fprintf(stderr,
+                "NanoVM drives Firecracker, which is a separate binary (not bundled).\n"
+                "Install it with one command:\n"
+                "    scripts/install-firecracker.sh\n"
+                "…or download it yourself from\n"
+                "    https://github.com/firecracker-microvm/firecracker/releases\n"
+                "put it on PATH (or ~/.local/bin, next to ./nanovm), or set:\n"
+                "    export NANOVM_FIRECRACKER=/path/to/firecracker\n"
+                "Then verify with: nanovm doctor\n");
+        free(fcbin);
+        return 1;
+    }
+    if (access("/dev/kvm", R_OK | W_OK) != 0) {
+        fprintf(stderr, "nanovm: /dev/kvm not accessible (%s). Firecracker needs KVM.\n",
+                strerror(errno));
+        free(fcbin);
+        return 1;
+    }
+    free(fcbin);
+
+    char sockpath[1024];
+    snprintf(sockpath, sizeof(sockpath), "%s/fc.sock", vmdir);
+    pid_t fcpid = -1;
+    int pty_master = -1;
+    if (fc_launch(name, vmdir, sockpath, interactive, &fcpid, &pty_master) != 0) {
+        fprintf(stderr, "nanovm: failed to launch firecracker for '%s'\n", name);
+        return 1;
+    }
+    /* Reap-guard: detached firecracker must not linger as our zombie when
+     * this process exits; we set SIGCHLD to SIG_IGN only briefly here. */
+    if (fc_wait_socket(sockpath, fcpid, 5) != 0) {
+        if (interactive)
+            fprintf(stderr, "nanovm: firecracker for '%s' died before API socket appeared (its output went to the console above)\n", name);
+        else
+            fprintf(stderr, "nanovm: firecracker for '%s' died before API socket appeared; see %s/serial.log\n",
+                    name, vmdir);
+        kill(fcpid, SIGKILL);
+        if (pty_master >= 0) close(pty_master);
+        return 1;
+    }
+    write_pidfile(vmdir, fcpid);
+
+    char rootfs[1024];
+    snprintf(rootfs, sizeof(rootfs), "%s/rootfs.ext4", vmdir);
+    /* vm.conf already stores absolute kernel/rootfs paths; bundle dir is
+     * vmdir but absolute fields resolve as-is. */
+    if (fc_configure_and_start(sockpath, &c, vmdir, rootfs) != 0) {
+        fprintf(stderr, "nanovm: failed to configure/start VM '%s'\n", name);
+        kill(fcpid, SIGTERM);
+        clear_pidfile(vmdir);
+        if (pty_master >= 0) close(pty_master);
+        return 1;
+    }
+    if (strcmp(c.net, "vsock") == 0 && spawn_vsock_proxy(vmdir, &c) != 0)
+        fprintf(stderr, "nanovm: warning: host vsock proxy listener failed to start (see %s/proxy.log); guest internet via proxy will not work\n", vmdir);
+    if (interactive) {
+        printf("nanovm: VM '%s' running. Ctrl-C stops it (no detach in interactive mode).\n", name);
+        int rc = nv_vm_pump_console(pty_master, fcpid);
+        close(pty_master);
+        /* Guest/host asked us to exit: stop the VM cleanly. */
+        nv_vm_stop(name, 0);
+        return rc;
+    }
+    printf("Started '%s' (firecracker pid %d)\n", name, (int)fcpid);
+    printf("  console : nanovm console %s\n", name);
+    printf("  logs    : nanovm logs -f %s\n", name);
+    printf("  stop    : nanovm stop %s\n", name);
+    return 0;
+}
+
+static volatile sig_atomic_t g_got_sigint = 0;
+static void on_sigint(int sig) { (void)sig; g_got_sigint = 1; }
+
+int nv_vm_pump_console(int pty_master, pid_t fcpid) {
+    struct termios orig;
+    int have_term = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &orig) == 0;
+    if (have_term) {
+        struct termios raw = orig;
+        raw.c_lflag &= ~(unsigned)(ICANON | ECHO);
+        raw.c_cc[VMIN] = 0;
+        raw.c_cc[VTIME] = 1;
+        tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigint;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    g_got_sigint = 0;
+
+    char buf[8192];
+    int rc = 0;
+    char stdinbuf[4096];
+    size_t inlen = 0;
+    for (;;) {
+        struct pollfd pfds[2];
+        pfds[0].fd = STDIN_FILENO; pfds[0].events = POLLIN;
+        pfds[1].fd = pty_master; pfds[1].events = POLLIN;
+        int pr = poll(pfds, 2, 200);
+        if (pr < 0 && errno == EINTR) {
+            if (g_got_sigint) break;
+            continue;
+        }
+        if (g_got_sigint) break;
+        if (pfds[1].revents & POLLIN) {
+            ssize_t n = read(pty_master, buf, sizeof(buf));
+            if (n > 0) {
+                ssize_t off = 0;
+                while (off < n) {
+                    ssize_t w = write(STDOUT_FILENO, buf + off, (size_t)(n - off));
+                    if (w <= 0) break;
+                    off += w;
+                }
+            } else if (n == 0) {
+                break;
+            } else if (errno != EIO && errno != EINTR) {
+                break;
+            }
+        }
+        if (pfds[0].revents & POLLIN) {
+            ssize_t n = read(STDIN_FILENO, stdinbuf + inlen, sizeof(stdinbuf) - inlen);
+            if (n > 0) {
+                inlen += (size_t)n;
+                ssize_t off = 0;
+                while (off < (ssize_t)inlen) {
+                    ssize_t w = write(pty_master, stdinbuf + off, inlen - (size_t)off);
+                    if (w <= 0) break;
+                    off += w;
+                }
+                memmove(stdinbuf, stdinbuf + off, inlen - (size_t)off);
+                inlen -= (size_t)off;
+            }
+        }
+        if (fcpid > 0 && !nv_pid_alive(fcpid)) break;
+    }
+    if (have_term) tcsetattr(STDIN_FILENO, TCSANOW, &orig);
+    return rc;
+}
+
+int nv_vm_stop(const char *name, int force) {
+    NvConfig c;
+    char vmdir[1024];
+    if (nv_vm_load(name, &c, vmdir, sizeof(vmdir)) != 0) {
+        fprintf(stderr, "nanovm: no such VM '%s'\n", name);
+        return 1;
+    }
+    kill_vsock_proxy(vmdir, &c);
+    int pid = nv_vm_running_pid(name);
+    if (!pid) {
+        clear_pidfile(vmdir);
+        printf("'%s' is not running\n", name);
+        return 0;
+    }
+    kill((pid_t)pid, force ? SIGKILL : SIGTERM);
+    for (int i = 0; i < 50 && nv_pid_alive((pid_t)pid); i++) usleep(100000);
+    if (nv_pid_alive((pid_t)pid)) kill((pid_t)pid, SIGKILL);
+    clear_pidfile(vmdir);
+    printf("Stopped '%s'\n", name);
+    return 0;
+}
+
+int nv_vm_kill(const char *name) { return nv_vm_stop(name, 1); }
+
+int nv_vm_restart(const char *name) {
+    nv_vm_stop(name, 0);
+    return nv_vm_start(name, 0, 0);
+}
+
+int nv_vm_remove(const char *name, int force) {
+    NvConfig c;
+    char vmdir[1024];
+    if (nv_vm_load(name, &c, vmdir, sizeof(vmdir)) != 0) {
+        fprintf(stderr, "nanovm: no such VM '%s'\n", name);
+        return 1;
+    }
+    if (nv_vm_running_pid(name)) {
+        if (!force) {
+            fprintf(stderr, "nanovm: '%s' is running; stop it first or use --force/-f\n", name);
+            return 1;
+        }
+        nv_vm_stop(name, 1);
+    }
+    int rc = nv_remove_tree(vmdir);
+    if (rc == 0) printf("Removed '%s'\n", name);
+    else fprintf(stderr, "nanovm: failed to remove %s\n", vmdir);
+    return rc ? 1 : 0;
+}
+
+int nv_vm_clone(const char *src, const char *dst) {
+    if (!nv_valid_name(dst)) { fprintf(stderr, "nanovm: invalid name '%s'\n", dst); return 1; }
+    NvConfig c;
+    char srcdir[1024];
+    if (nv_vm_load(src, &c, srcdir, sizeof(srcdir)) != 0) {
+        fprintf(stderr, "nanovm: no such VM '%s'\n", src);
+        return 1;
+    }
+    if (nv_vm_running_pid(src)) {
+        fprintf(stderr, "nanovm: stop '%s' before cloning (disk would be inconsistent)\n", src);
+        return 1;
+    }
+    char *dstdir = nv_vm_dir(dst);
+    if (nv_exists(dstdir)) {
+        fprintf(stderr, "nanovm: VM '%s' already exists\n", dst);
+        free(dstdir);
+        return 1;
+    }
+    if (nv_mkdir_p(dstdir) != 0) { free(dstdir); return 1; }
+    char sroot[1024], droot[1024];
+    snprintf(sroot, sizeof(sroot), "%s/rootfs.ext4", srcdir);
+    snprintf(droot, sizeof(droot), "%s/rootfs.ext4", dstdir);
+    if (nv_copy_file(sroot, droot) != 0) {
+        fprintf(stderr, "nanovm: clone copy failed\n");
+        nv_remove_tree(dstdir);
+        free(dstdir);
+        return 1;
+    }
+    snprintf(c.name, sizeof(c.name), "%s", dst);
+    snprintf(c.rootfs, sizeof(c.rootfs), "%s", droot);
+    { char now[40]; nv_now_iso(now, sizeof(now)); snprintf(c.created, sizeof(c.created), "%s", now); }
+    char *conf = nv_path_join(dstdir, "vm.conf");
+    int rc = nv_config_write_file(conf, &c);
+    free(conf); free(dstdir);
+    if (rc == 0) printf("Cloned '%s' -> '%s'\n", src, dst);
+    return rc ? 1 : 0;
+}
+
+static void free_names(char **names, int n) {
+    for (int i = 0; i < n; i++) free(names[i]);
+    free(names);
+}
+
+int nv_vm_ps(int show_all) {
+    char **names = NULL;
+    int n = nv_vm_list_names(&names);
+    if (n <= 0) {
+        printf("No VMs yet. Create one: nanovm run --name demo <image>\n");
+        free_names(names, n);
+        return 0;
+    }
+    printf("%-28s %-20s %-10s %-8s %s\n", "NAME", "IMAGE", "STATE", "PID", "CMDLINE/CPU");
+    for (int i = 0; i < n; i++) {
+        int running = nv_vm_running_pid(names[i]);
+        if (!show_all && !running) {
+            /* Docker ps hides stopped; docker ps -a shows all. Keep name for -a below. */
+        }
+        NvConfig c;
+        char vmdir[1024];
+        if (nv_vm_load(names[i], &c, vmdir, sizeof(vmdir)) != 0) continue;
+        if (!show_all && !running) continue;
+        char cpuinfo[128] = "";
+        if (running) {
+            char statpath[128];
+            snprintf(statpath, sizeof(statpath), "/proc/%d/stat", running);
+            char *data = NULL;
+            if (nv_read_file(statpath, &data, NULL) == 0) {
+                /* utime+stime are fields 14,15 — crude parse past last ')' */
+                char *rp = strrchr(data, ')');
+                if (rp) {
+                    long long ut = 0, st = 0;
+                    char *save = NULL;
+                    int field = 3;
+                    for (char *tok = strtok_r(rp + 2, " ", &save); tok; tok = strtok_r(NULL, " ", &save)) {
+                        if (field == 14) ut = atoll(tok);
+                        if (field == 15) st = atoll(tok);
+                        field++;
+                    }
+                    snprintf(cpuinfo, sizeof(cpuinfo), "cpu_ticks=%lld", ut + st);
+                }
+                free(data);
+            }
+        }
+        printf("%-28s %-20s %-10s %-8d %s\n", names[i], c.image,
+               running ? "running" : "stopped", running, cpuinfo);
+    }
+    free_names(names, n);
+    return 0;
+}
+
+int nv_vm_inspect(const char *name) {
+    NvConfig c;
+    char vmdir[1024];
+    if (nv_vm_load(name, &c, vmdir, sizeof(vmdir)) != 0) {
+        /* Maybe it's an image name. */
+        return nv_preset_show(name);
+    }
+    char *conf = nv_path_join(vmdir, "vm.conf");
+    char *data = NULL;
+    if (nv_read_file(conf, &data, NULL) == 0) {
+        printf("%s", data);
+        if (data[0] && data[strlen(data) - 1] != '\n') printf("\n");
+        free(data);
+    }
+    int pid = nv_vm_running_pid(name);
+    printf("state=%s\n", pid ? "running" : "stopped");
+    printf("pid=%d\n", pid);
+    printf("dir=%s\n", vmdir);
+    char rootfs[1024];
+    snprintf(rootfs, sizeof(rootfs), "%s/rootfs.ext4", vmdir);
+    printf("rootfs=%s (%lld bytes)\n", rootfs, nv_file_size(rootfs));
+    free(conf);
+    return 0;
+}
+
+int nv_vm_logs(const char *name, int follow) {
+    char vmdir[1024];
+    NvConfig c;
+    if (nv_vm_load(name, &c, vmdir, sizeof(vmdir)) != 0) {
+        fprintf(stderr, "nanovm: no such VM '%s'\n", name);
+        return 1;
+    }
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/serial.log", vmdir);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        printf("(no serial log yet for '%s' — start the VM first)\n", name);
+        return 0;
+    }
+    char buf[8192];
+    ssize_t n;
+    struct stat st;
+    off_t pos = 0;
+    if (fstat(fd, &st) == 0) pos = 0;
+    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+        (void)!write(STDOUT_FILENO, buf, (size_t)n);
+        pos += n;
+    }
+    if (!follow) { close(fd); return 0; }
+    printf("--- following %s (Ctrl-C to stop) ---\n", path);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigint;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    g_got_sigint = 0;
+    while (!g_got_sigint) {
+        struct stat cur;
+        int have_cur = (stat(path, &cur) == 0);
+        if (have_cur && cur.st_size > pos) {
+            lseek(fd, pos, SEEK_SET);
+            while ((n = read(fd, buf, sizeof(buf))) > 0) {
+                (void)!write(STDOUT_FILENO, buf, (size_t)n);
+                pos += n;
+            }
+        }
+        usleep(100000);
+        cur.st_size = 0;
+        if (!nv_vm_running_pid(name) && stat(path, &cur) == 0 && pos >= cur.st_size)
+            break; /* VM stopped and log fully drained */
+    }
+    close(fd);
+    return 0;
+}
+
+int nv_vm_console(const char *name) {
+    NvConfig c;
+    char vmdir[1024];
+    if (nv_vm_load(name, &c, vmdir, sizeof(vmdir)) != 0) {
+        fprintf(stderr, "nanovm: no such VM '%s'\n", name);
+        return 1;
+    }
+    if (!nv_vm_running_pid(name)) {
+        fprintf(stderr, "nanovm: '%s' is not running. Start it interactively: nanovm run --interactive <image>\n"
+                        "or: nanovm start %s  then `nanovm console %s` to follow its serial log\n",
+                name, name, name);
+        return 1;
+    }
+    fprintf(stderr,
+            "nanovm: attached to '%s' serial log (read-only; detached VMs log here).\n"
+            "For a writable console, start with: nanovm run --interactive ...\n"
+            "Press q or Ctrl-C to leave.\n", name);
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/serial.log", vmdir);
+    int fd = open(path, O_RDONLY);
+    struct stat st;
+    off_t pos = 0;
+    if (fd >= 0 && fstat(fd, &st) == 0) pos = st.st_size;
+    struct termios orig;
+    int have_term = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &orig) == 0;
+    if (have_term) {
+        struct termios raw = orig;
+        raw.c_lflag &= ~(unsigned)(ICANON | ECHO);
+        tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigint;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    g_got_sigint = 0;
+    char buf[8192];
+    while (!g_got_sigint) {
+        struct pollfd pfds[2];
+        pfds[0].fd = STDIN_FILENO; pfds[0].events = POLLIN;
+        pfds[1].fd = fd; pfds[1].events = POLLIN;
+        int pr = poll(pfds, 2, 200);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pfds[0].revents & POLLIN) {
+            char ch;
+            if (read(STDIN_FILENO, &ch, 1) == 1 && (ch == 'q' || ch == 27)) break;
+        }
+        if (fd >= 0) {
+            struct stat cur;
+            if (stat(path, &cur) == 0 && cur.st_size > pos) {
+                lseek(fd, pos, SEEK_SET);
+                ssize_t n;
+                while ((n = read(fd, buf, sizeof(buf))) > 0) {
+                    (void)!write(STDOUT_FILENO, buf, (size_t)n);
+                    pos += n;
+                }
+            }
+        }
+    }
+    if (have_term) tcsetattr(STDIN_FILENO, TCSANOW, &orig);
+    if (fd >= 0) close(fd);
+    return 0;
+}
+
+int nv_vm_ssh(const char *name) {
+    NvConfig c;
+    char vmdir[1024];
+    if (nv_vm_load(name, &c, vmdir, sizeof(vmdir)) != 0) {
+        fprintf(stderr, "nanovm: no such VM '%s'\n", name);
+        return 1;
+    }
+    if (!*c.guest_ip) {
+        fprintf(stderr, "nanovm: VM '%s' has no guest_ip= in its config; SSH needs net=tap|proxy + guest_ip.\n", name);
+        return 1;
+    }
+    const char *user = *c.ssh_user ? c.ssh_user : "root";
+    char portbuf[32];
+    snprintf(portbuf, sizeof(portbuf), "%d", c.ssh_port > 0 ? c.ssh_port : 22);
+    printf("nanovm: ssh %s@%s -p %s\n", user, c.guest_ip, portbuf);
+    pid_t pid = fork();
+    if (pid == 0) {
+        execlp("ssh", "ssh", "-p", portbuf, "-o", "StrictHostKeyChecking=accept-new",
+               "-l", user, c.guest_ip, (char *)NULL);
+        _exit(127);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+}
+
+/* ---- folder sharing (on-demand, vsock; nothing shared by default) ---- */
+
+#define NV_SHARE_PORT 4096
+
+static FILE *share_connect(const char *vmdir) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/vsock.sock", vmdir);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return NULL;
+    struct timeval tv; tv.tv_sec = 30; tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(addr.sun_path)) { close(fd); return NULL; }
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        fprintf(stderr, "nanovm share: cannot connect to %s (is the VM running with net=vsock?)\n", path);
+        close(fd);
+        return NULL;
+    }
+    FILE *f = fdopen(fd, "r+");
+    if (!f) { close(fd); return NULL; }
+    fprintf(f, "CONNECT %d\n", NV_SHARE_PORT);
+    fflush(f);
+    char line[256];
+    if (!fgets(line, sizeof(line), f) || strncmp(line, "OK", 2) != 0) {
+        fprintf(stderr,
+                "nanovm share: guest share agent not reachable.\n"
+                "The VM must be running with net=vsock and have nanovm-share injected\n"
+                "(VMs created before this feature: recreate with --net vsock).\n");
+        fclose(f);
+        return NULL;
+    }
+    return f;
+}
+
+static int share_copy_exact(FILE *out, FILE *in, long long size) {
+    char buf[65536];
+    long long left = size;
+    while (left > 0) {
+        size_t want = left > (long long)sizeof(buf) ? sizeof(buf) : (size_t)left;
+        size_t n = fread(buf, 1, want, in);
+        if (n == 0) return -1;
+        if (fwrite(buf, 1, n, out) != n) return -1;
+        left -= (long long)n;
+    }
+    return fflush(out) == 0 ? 0 : -1;
+}
+
+static const char *path_basename(const char *p) {
+    const char *s = strrchr(p, '/');
+    return s ? s + 1 : p;
+}
+
+static void join_guest(char *out, size_t outsz, const char *dir, const char *name) {
+    size_t dl = strlen(dir);
+    if (dl && dir[dl - 1] == '/') snprintf(out, outsz, "%s%s", dir, name);
+    else snprintf(out, outsz, "%s/%s", dir, name);
+}
+
+static int share_put_file(const char *vmdir, const char *localpath, const char *guestpath) {
+    struct stat st;
+    if (stat(localpath, &st) != 0 || !S_ISREG(st.st_mode)) {
+        fprintf(stderr, "nanovm share: not a regular file: %s\n", localpath);
+        return 1;
+    }
+    FILE *in = fopen(localpath, "rb");
+    if (!in) { fprintf(stderr, "nanovm share: cannot open %s: %s\n", localpath, strerror(errno)); return 1; }
+    FILE *f = share_connect(vmdir);
+    if (!f) { fclose(in); return 1; }
+    fprintf(f, "PUT %s %lld\n", guestpath, (long long)st.st_size);
+    int rc = share_copy_exact(f, in, (long long)st.st_size);
+    fclose(in);
+    if (rc != 0) { fprintf(stderr, "nanovm share: transfer failed for %s\n", localpath); fclose(f); return 1; }
+    char line[256];
+    line[0] = '\0';
+    if (!fgets(line, sizeof(line), f) || strncmp(line, "OK", 2) != 0) {
+        fprintf(stderr, "nanovm share: guest rejected %s: %s\n", guestpath, line[0] ? line : "(no reply)");
+        fclose(f);
+        return 1;
+    }
+    fclose(f);
+    printf("push %s -> %s (%lld bytes)\n", localpath, guestpath, (long long)st.st_size);
+    return 0;
+}
+
+static int share_mkdir_remote(const char *vmdir, const char *guestdir) {
+    FILE *f = share_connect(vmdir);
+    if (!f) return 1;
+    fprintf(f, "MKDIR %s\n", guestdir);
+    char line[256];
+    line[0] = '\0';
+    int ok = fgets(line, sizeof(line), f) && strncmp(line, "OK", 2) == 0;
+    if (!ok) fprintf(stderr, "nanovm share: guest mkdir %s failed: %s\n", guestdir, line[0] ? line : "?");
+    fclose(f);
+    return ok ? 0 : 1;
+}
+
+static int share_push_rec(const char *vmdir, const char *localpath, const char *guestdir);
+
+static int share_push_rec(const char *vmdir, const char *localpath, const char *guestdir) {
+    struct stat st;
+    if (stat(localpath, &st) != 0) {
+        fprintf(stderr, "nanovm share: cannot stat %s: %s\n", localpath, strerror(errno));
+        return 1;
+    }
+    if (S_ISREG(st.st_mode)) {
+        char gp[2048];
+        join_guest(gp, sizeof(gp), guestdir, path_basename(localpath));
+        return share_put_file(vmdir, localpath, gp);
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "nanovm share: skipping non-file/non-dir: %s\n", localpath);
+        return 1;
+    }
+    const char *base = path_basename(localpath);
+    char gdir[2048];
+    if (!*base || !strcmp(base, ".") || !strcmp(base, ".."))
+        snprintf(gdir, sizeof(gdir), "%s", guestdir);
+    else
+        join_guest(gdir, sizeof(gdir), guestdir, base);
+    if (share_mkdir_remote(vmdir, gdir) != 0) return 1;
+    DIR *d = opendir(localpath);
+    if (!d) { fprintf(stderr, "nanovm share: cannot open dir %s\n", localpath); return 1; }
+    int rc = 0, pushed = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char child[2048];
+        snprintf(child, sizeof(child), "%s/%s", localpath, e->d_name);
+        if (share_push_rec(vmdir, child, gdir) == 0) pushed++;
+        else rc = 1;
+    }
+    closedir(d);
+    printf("push dir %s -> %s (%d entries)\n", localpath, gdir, pushed);
+    return rc;
+}
+
+typedef struct { char type; long long size; char name[512]; } ShareEntry;
+
+static int share_list_remote(const char *vmdir, const char *guestpath,
+                             ShareEntry **out, int *count_out) {
+    FILE *f = share_connect(vmdir);
+    if (!f) return -1;
+    fprintf(f, "LIST %s\n", guestpath);
+    char line[1024];
+    if (!fgets(line, sizeof(line), f) || strncmp(line, "OK", 2) != 0) {
+        fclose(f);
+        return -1;
+    }
+    ShareEntry *arr = NULL;
+    int n = 0, cap = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "END", 3) == 0) break;
+        char ty = 0;
+        long long sz = 0;
+        char name[512];
+        int used = 0;
+        if (sscanf(line, "%c %lld %511[^\n]", &ty, &sz, name) < 3) continue;
+        (void)used;
+        if (n == cap) { cap = cap ? cap * 2 : 32; arr = nv_xrealloc(arr, (size_t)cap * sizeof(*arr)); }
+        arr[n].type = ty; arr[n].size = sz;
+        snprintf(arr[n].name, sizeof(arr[n].name), "%s", name);
+        n++;
+    }
+    fclose(f);
+    *out = arr; *count_out = n;
+    return 0;
+}
+
+static int share_get_file(const char *vmdir, const char *guestpath, const char *localpath) {
+    FILE *f = share_connect(vmdir);
+    if (!f) return 1;
+    fprintf(f, "GET %s\n", guestpath);
+    char line[256];
+    if (!fgets(line, sizeof(line), f)) { fclose(f); return 1; }
+    if (strncmp(line, "OK", 2) != 0) {
+        fprintf(stderr, "nanovm share: guest GET %s failed: %s\n", guestpath, line);
+        fclose(f);
+        return 1;
+    }
+    long long size = atoll(line + 2);
+    /* Ensure local parent exists. */
+    {
+        char tmp[1024];
+        snprintf(tmp, sizeof(tmp), "%s", localpath);
+        char *slash = strrchr(tmp, '/');
+        if (slash && slash != tmp) { *slash = '\0'; nv_mkdir_p(tmp); }
+    }
+    FILE *out = fopen(localpath, "wb");
+    if (!out) { fprintf(stderr, "nanovm share: cannot create %s: %s\n", localpath, strerror(errno)); fclose(f); return 1; }
+    int rc = share_copy_exact(out, f, size);
+    fclose(out); fclose(f);
+    if (rc != 0) { fprintf(stderr, "nanovm share: transfer failed for %s\n", guestpath); return 1; }
+    printf("pull %s -> %s (%lld bytes)\n", guestpath, localpath, size);
+    return 0;
+}
+
+static int share_pull_rec(const char *vmdir, const char *guestpath, const char *localexact) {
+    ShareEntry *entries = NULL;
+    int n = 0;
+    if (share_list_remote(vmdir, guestpath, &entries, &n) != 0)
+        return share_get_file(vmdir, guestpath, localexact); /* not a dir: treat as file */
+    nv_mkdir_p(localexact);
+    int rc = 0;
+    for (int i = 0; i < n; i++) {
+        char gp[2048], lp[2048];
+        join_guest(gp, sizeof(gp), guestpath, entries[i].name);
+        snprintf(lp, sizeof(lp), "%s/%s", localexact, entries[i].name);
+        if (entries[i].type == 'D') {
+            if (share_pull_rec(vmdir, gp, lp) != 0) rc = 1;
+        } else {
+            if (share_get_file(vmdir, gp, lp) != 0) rc = 1;
+        }
+    }
+    free(entries);
+    return rc;
+}
+
+int nv_vm_share_push(const char *vm, const char *localpath, const char *guestdir) {
+    NvConfig c; char vmdir[1024];
+    if (nv_vm_load(vm, &c, vmdir, sizeof(vmdir)) != 0) {
+        fprintf(stderr, "nanovm share: no such VM '%s'\n", vm); return 1;
+    }
+    if (!nv_vm_running_pid(vm)) {
+        fprintf(stderr, "nanovm share: VM '%s' is not running (start it first)\n", vm); return 1;
+    }
+    return share_push_rec(vmdir, localpath, guestdir);
+}
+
+int nv_vm_share_pull(const char *vm, const char *guestpath, const char *localpath) {
+    NvConfig c; char vmdir[1024];
+    if (nv_vm_load(vm, &c, vmdir, sizeof(vmdir)) != 0) {
+        fprintf(stderr, "nanovm share: no such VM '%s'\n", vm); return 1;
+    }
+    if (!nv_vm_running_pid(vm)) {
+        fprintf(stderr, "nanovm share: VM '%s' is not running (start it first)\n", vm); return 1;
+    }
+    /* If localpath is an existing directory or ends with '/', place the
+     * guest basename inside it; otherwise treat it as the exact target. */
+    char target[2048];
+    struct stat st;
+    size_t ll = strlen(localpath);
+    int isdir_hint = (ll && localpath[ll - 1] == '/') ||
+                     (stat(localpath, &st) == 0 && S_ISDIR(st.st_mode));
+    if (isdir_hint) {
+        join_guest(target, sizeof(target), localpath, path_basename(guestpath));
+    } else {
+        snprintf(target, sizeof(target), "%s", localpath);
+    }
+    return share_pull_rec(vmdir, guestpath, target);
+}
+
+int nv_vm_share_ls(const char *vm, const char *guestdir) {
+    NvConfig c; char vmdir[1024];
+    if (nv_vm_load(vm, &c, vmdir, sizeof(vmdir)) != 0) {
+        fprintf(stderr, "nanovm share: no such VM '%s'\n", vm); return 1;
+    }
+    if (!nv_vm_running_pid(vm)) {
+        fprintf(stderr, "nanovm share: VM '%s' is not running (start it first)\n", vm); return 1;
+    }
+    ShareEntry *entries = NULL;
+    int n = 0;
+    if (share_list_remote(vmdir, guestdir, &entries, &n) != 0) {
+        fprintf(stderr, "nanovm share: cannot list guest path '%s'\n", guestdir);
+        return 1;
+    }
+    for (int i = 0; i < n; i++)
+        printf("%s %12lld %s%s\n", entries[i].type == 'D' ? "d" : "-", entries[i].size,
+               entries[i].name, entries[i].type == 'D' ? "/" : "");
+    free(entries);
+    return 0;
+}
+
+/* ---- snapshots ------------------------------------------------------- */
+
+static int snap_dir_path(const char *vm, const char *snap, char *out, size_t outsz) {
+    char vmdir[1024];
+    NvConfig c;
+    if (nv_vm_load(vm, &c, vmdir, sizeof(vmdir)) != 0) return -1;
+    snprintf(out, outsz, "%s/snapshots/%s", vmdir, snap);
+    return 0;
+}
+
+int nv_vm_snapshot_create(const char *vm, const char *snap) {
+    if (!nv_valid_name(snap)) { fprintf(stderr, "nanovm: invalid snapshot name '%s'\n", snap); return 1; }
+    NvConfig c;
+    char vmdir[1024];
+    if (nv_vm_load(vm, &c, vmdir, sizeof(vmdir)) != 0) {
+        fprintf(stderr, "nanovm: no such VM '%s'\n", vm);
+        return 1;
+    }
+    int pid = nv_vm_running_pid(vm);
+    if (!pid) {
+        fprintf(stderr, "nanovm: Firecracker snapshots need a running VM (pause+snapshot API).\n"
+                        "Start '%s' first, then: nanovm snapshot create %s %s\n", vm, vm, snap);
+        return 1;
+    }
+    char sdir[1024];
+    if (snap_dir_path(vm, snap, sdir, sizeof(sdir)) != 0) return 1;
+    if (nv_exists(sdir)) { fprintf(stderr, "nanovm: snapshot '%s' already exists\n", snap); return 1; }
+    nv_mkdir_p(sdir);
+    char sockpath[1024];
+    snprintf(sockpath, sizeof(sockpath), "%s/fc.sock", vmdir);
+    char *resp = NULL; int status = 0;
+    /* Firecracker >=1.10: pause/resume is PATCH /vm {"state":...},
+     * not PUT /actions InstancePause (removed). */
+    const char *methods[2] = { "PATCH", "PUT" };
+    const char *steps[2] = { "/vm", "/snapshot/create" };
+    char snapjson[1024];
+    snprintf(snapjson, sizeof(snapjson),
+             "{\"snapshot_type\":\"Full\",\"snapshot_path\":\"%s/snapshot\",\"mem_file_path\":\"%s/mem\"}",
+             sdir, sdir);
+    const char *bodies[2] = { "{\"state\":\"Paused\"}", snapjson };
+    for (int i = 0; i < 2; i++) {
+        if (fc_api(sockpath, methods[i], steps[i], bodies[i], &resp, &status) != 0 || status < 200 || status >= 300) {
+            fprintf(stderr, "nanovm: snapshot step %s %s failed (HTTP %d): %s\n", methods[i], steps[i], status, resp ? resp : "");
+            free(resp);
+            /* Try to resume so the VM is not left paused, drop partial snapshot. */
+            fc_api(sockpath, "PATCH", "/vm", "{\"state\":\"Resumed\"}", NULL, NULL);
+            nv_remove_tree(sdir);
+            return 1;
+        }
+        free(resp); resp = NULL;
+    }
+    /* Copy the disk while paused for a consistent snapshot. */
+    char sroot[1024], droot[1024];
+    snprintf(sroot, sizeof(sroot), "%s/rootfs.ext4", vmdir);
+    snprintf(droot, sizeof(droot), "%s/rootfs.ext4", sdir);
+    int copyrc = nv_copy_file(sroot, droot);
+    char *sconf = nv_path_join(sdir, "vm.conf");
+    nv_config_write_file(sconf, &c);
+    free(sconf);
+    fc_api(sockpath, "PATCH", "/vm", "{\"state\":\"Resumed\"}", NULL, NULL);
+    if (copyrc != 0) { fprintf(stderr, "nanovm: snapshot disk copy failed\n"); nv_remove_tree(sdir); return 1; }
+    printf("Snapshot '%s' of '%s' created at %s\n", snap, vm, sdir);
+    return 0;
+}
+
+int nv_vm_snapshot_list(const char *vm) {
+    char vmdir[1024];
+    NvConfig c;
+    if (nv_vm_load(vm, &c, vmdir, sizeof(vmdir)) != 0) {
+        fprintf(stderr, "nanovm: no such VM '%s'\n", vm);
+        return 1;
+    }
+    char sdir[1024];
+    snprintf(sdir, sizeof(sdir), "%s/snapshots", vmdir);
+    DIR *d = opendir(sdir);
+    if (!d) { printf("No snapshots for '%s'\n", vm); return 0; }
+    struct dirent *e;
+    int any = 0;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char *full = nv_path_join(sdir, e->d_name);
+        if (nv_is_dir(full)) { printf("%s\n", e->d_name); any = 1; }
+        free(full);
+    }
+    closedir(d);
+    if (!any) printf("No snapshots for '%s'\n", vm);
+    return 0;
+}
+
+int nv_vm_snapshot_delete(const char *vm, const char *snap) {
+    char sdir[1024];
+    if (snap_dir_path(vm, snap, sdir, sizeof(sdir)) != 0) {
+        fprintf(stderr, "nanovm: no such VM '%s'\n", vm);
+        return 1;
+    }
+    if (!nv_exists(sdir)) { fprintf(stderr, "nanovm: no snapshot '%s' for '%s'\n", snap, vm); return 1; }
+    if (nv_remove_tree(sdir) == 0) { printf("Deleted snapshot '%s' of '%s'\n", snap, vm); return 0; }
+    return 1;
+}
+
+int nv_vm_snapshot_restore(const char *vm, const char *snap, const char *as_name) {
+    if (!nv_valid_name(vm) || !nv_valid_name(snap)) return 1;
+    const char *target = (as_name && *as_name) ? as_name : vm;
+    if (!nv_valid_name(target)) { fprintf(stderr, "nanovm: invalid target name '%s'\n", target); return 1; }
+    if (strcmp(target, vm) != 0) {
+        /* Firecracker snapshots record the absolute rootfs path inside the
+         * CRC64-protected state file, and FC 1.12's snapshot-editor cannot
+         * rewrite it. Restoring under a different disk path is therefore
+         * not safely possible. In-place restore (same VM, stopped) works:
+         * we replace its disk with the snapshot's copy at the same path. */
+        fprintf(stderr,
+                "nanovm snapshot restore: --as '%s' is not supported.\n"
+                "Firecracker snapshots bind to the original VM's disk path (CRC-protected state).\n"
+                "Use in-place restore:  nanovm snapshot restore %s %s\n"
+                "Or get a fresh VM from the snapshot-time disk:  nanovm clone %s %s (then `nanovm start %s`)\n",
+                target, vm, snap, vm, target, target);
+        return 1;
+    }
+    char sdir[1024];
+    if (snap_dir_path(vm, snap, sdir, sizeof(sdir)) != 0) {
+        fprintf(stderr, "nanovm: no such VM '%s'\n", vm);
+        return 1;
+    }
+    char spath[1024], mpath[1024], sroot[1024], sconfpath[1024];
+    snprintf(spath, sizeof(spath), "%s/snapshot", sdir);
+    snprintf(mpath, sizeof(mpath), "%s/mem", sdir);
+    snprintf(sroot, sizeof(sroot), "%s/rootfs.ext4", sdir);
+    snprintf(sconfpath, sizeof(sconfpath), "%s/vm.conf", sdir);
+    if (!nv_exists(spath) || !nv_exists(mpath)) {
+        fprintf(stderr, "nanovm: snapshot '%s' incomplete (missing snapshot/mem files)\n", snap);
+        return 1;
+    }
+    NvConfig c;
+    if (nv_config_parse_file(sconfpath, &c) != 0) {
+        fprintf(stderr, "nanovm: snapshot '%s' has no vm.conf\n", snap);
+        return 1;
+    }
+    char *dstdir = nv_vm_dir(target);
+    int existed = nv_exists(dstdir);
+    if (existed && strcmp(target, vm) == 0 && nv_vm_running_pid(target)) {
+        fprintf(stderr, "nanovm: stop '%s' before restoring in place\n", target);
+        free(dstdir);
+        return 1;
+    }
+    if (!existed) nv_mkdir_p(dstdir);
+    char droot[1024];
+    snprintf(droot, sizeof(droot), "%s/rootfs.ext4", dstdir);
+    if (nv_copy_file(sroot, droot) != 0) {
+        fprintf(stderr, "nanovm: restore disk copy failed\n");
+        free(dstdir);
+        return 1;
+    }
+    snprintf(c.name, sizeof(c.name), "%s", target);
+    snprintf(c.rootfs, sizeof(c.rootfs), "%s", droot);
+    { char now[40]; nv_now_iso(now, sizeof(now)); snprintf(c.created, sizeof(c.created), "%s", now); }
+    char *dconf = nv_path_join(dstdir, "vm.conf");
+    nv_config_write_file(dconf, &c);
+    free(dconf);
+
+    /* Launch Firecracker and load the snapshot in place of InstanceStart. */
+    if (nv_vm_running_pid(target)) nv_vm_stop(target, 0);
+    char sockpath[1024];
+    snprintf(sockpath, sizeof(sockpath), "%s/fc.sock", dstdir);
+    pid_t fcpid = -1;
+    if (fc_launch(target, dstdir, sockpath, 0, &fcpid, NULL) != 0 ||
+        fc_wait_socket(sockpath, fcpid, 5) != 0) {
+        fprintf(stderr, "nanovm: firecracker launch failed during restore\n");
+        free(dstdir);
+        return 1;
+    }
+    write_pidfile(dstdir, fcpid);
+    /* In-place restore: /snapshot/load is the ONLY configuration step.
+     * Boot-source, machine-config and the drive (whose path_on_host is the
+     * very file we just replaced with the snapshot's disk copy) all come
+     * from the snapshot state. resume_vm resumes the guest immediately. */
+    char *resp = NULL; int status = 0;
+    int ok = 1;
+    char loadjson[1024];
+    snprintf(loadjson, sizeof(loadjson),
+             "{\"snapshot_path\":\"%s\",\"mem_file_path\":\"%s\",\"enable_diff_snapshots\":false,\"resume_vm\":true}",
+             spath, mpath);
+    if (fc_api(sockpath, "PUT", "/snapshot/load", loadjson, &resp, &status) != 0 ||
+        status < 200 || status >= 300) {
+        fprintf(stderr, "nanovm: restore step PUT /snapshot/load failed (HTTP %d): %s\n",
+                status, resp ? resp : "");
+        ok = 0;
+    }
+    free(resp);
+    if (!ok) {
+        kill(fcpid, SIGKILL);
+        clear_pidfile(dstdir);
+        free(dstdir);
+        return 1;
+    }
+    if (strcmp(c.net, "vsock") == 0)
+        spawn_vsock_proxy(dstdir, &c);
+    printf("Restored snapshot '%s' of '%s' as '%s' (resumed)\n", snap, vm, target);
+    free(dstdir);
+    return 0;
+}
+
+int nv_vm_snapshot_image(const char *vm) {
+    (void)vm;
+    return 1;
+}

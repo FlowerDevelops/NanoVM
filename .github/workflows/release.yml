@@ -1,0 +1,49 @@
+name: Release
+
+# TRUST MODEL: the maintainer's PGP private key NEVER enters GitHub.
+# CI only tests + builds UNSIGNED artifacts. The maintainer signs
+# locally (scripts/release.sh on their own machine) and uploads the
+# resulting .asc signatures + signed SHA256SUMS to the release.
+# See RELEASING.md.
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y e2fsprogs python3
+          make clean && make && make test
+
+      - name: Build UNSIGNED release artifacts (signing happens locally)
+        env:
+          NANOVM_SIGN: "none"
+          NANOVM_RELEASE_SKIP_TESTS: "1"
+        run: scripts/release.sh "${{ github.ref_name }}" dist
+
+      - name: Publish GitHub Release (unsigned CI artifacts)
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          body: |
+            ⚠️ These CI-built artifacts are **unsigned by design**: the
+            maintainer's PGP key never leaves their own machine and is
+            never uploaded to GitHub/CI.
+
+            The authoritative signed release (tarball + `.asc` signatures
+            + signed `SHA256SUMS`) is built and signed locally by the
+            maintainer with `scripts/release.sh`. Verify any download
+            against the signed `SHA256SUMS.asc` before installing.
+            See RELEASING.md in the tarball.
+          generate_release_notes: true

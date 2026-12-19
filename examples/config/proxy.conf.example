@@ -1,0 +1,26 @@
+# NanoVM MicroVM Proxy config — copy to ~/.config/nanovm/proxy.conf
+# The proxy runs on the HOST. Guests only ever talk to the proxy.
+#
+# Internet <- Proxy (this config + secrets.conf, real tokens) <- MicroVM (fake tokens only)
+
+# Bind address. Loopback and RFC1918/private only, by design:
+# the proxy holds real tokens, so it must never be LAN/internet reachable
+# unless you explicitly set NANOVM_PROXY_ALLOW_PUBLIC=1.
+# For VM networking bind the tap host IP instead, e.g. listen=172.31.0.1:3128
+listen=127.0.0.1:3128
+
+# What happens when no rule matches a domain?
+default=deny
+
+# Domain rules. "*.example.com" matches subdomains. Deny always wins.
+# HTTPS CONNECT tunnels are allowed/denied by hostname the same way.
+allow=*.github.com
+allow=api.github.com
+allow=pypi.org
+allow=*.alpinelinux.org
+allow=archive.ubuntu.com
+allow=security.ubuntu.com
+allow=example.com
+# deny=
+deny=*.evil.example
+# Check a verdict without sending traffic:  nanovm proxy test api.github.com
