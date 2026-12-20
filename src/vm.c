@@ -484,16 +484,22 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
     nv_write_file(installpath, install_script);
     nv_write_file(unitpath, unit ? unit : "");
     /* Append the MITM CA to a copy of the guest system bundle, if the
-     * image has one (Go/system-pool tools read it directly). */
+     * image has one (Go/system-pool tools read it directly). Minimized
+     * images may have NO bundle file at all — then create one containing
+     * just our CA, or curl/OpenSSL fail with "error setting certificate
+     * file: /etc/ssl/certs/ca-certificates.crt" (curl error 77). */
     int have_bundle = 0;
     if (ca_host) {
+        int bundle_exists = debugfs_exists(rootfs_path, "/etc/ssl/certs/ca-certificates.crt");
         char cmd[1400];
         snprintf(cmd, sizeof(cmd), "dump /etc/ssl/certs/ca-certificates.crt %s", bundlepath);
         char *argv[] = { "debugfs", "-R", cmd, (char *)rootfs_path, NULL };
         char *out = NULL;
-        (void)run_capture(argv, &out);
+        if (bundle_exists) (void)run_capture(argv, &out);
         free(out);
-        if (nv_file_size(bundlepath) > 0) {
+        if (!bundle_exists) {
+            if (nv_copy_file(ca_host, bundlepath) == 0) have_bundle = 1;
+        } else if (nv_file_size(bundlepath) > 0) {
             char *cert = NULL;
             char *bundle = NULL;
             if (nv_read_file(ca_host, &cert, NULL) == 0 &&
@@ -552,6 +558,7 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
         snprintf(line, sizeof(line), "write %s /etc/ssl/nanovm-ca.crt\n", capath_tmp);
         strncat(cmds, line, sizeof(cmds) - strlen(cmds) - 1);
         if (have_bundle) {
+            strncat(cmds, "mkdir /etc/ssl/certs\n", sizeof(cmds) - strlen(cmds) - 1);
             strncat(cmds, "rm /etc/ssl/certs/ca-certificates.crt\n", sizeof(cmds) - strlen(cmds) - 1);
             snprintf(line, sizeof(line), "write %s /etc/ssl/certs/ca-certificates.crt\n", bundlepath);
             strncat(cmds, line, sizeof(cmds) - strlen(cmds) - 1);
