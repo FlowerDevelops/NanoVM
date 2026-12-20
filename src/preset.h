@@ -26,6 +26,7 @@ typedef struct {
     int proxy_port;
     int ssh_port;
     char ssh_user[64];
+    char agent[256];     /* vm.conf only: comma-separated agent presets, e.g. claude-code,codex */
 } NvConfig;
 
 void nv_config_defaults(NvConfig *c);

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE 1
 #include "preset.h"
+#include "agents.h"
 #include "util.h"
 #include "vm.h" /* nv_vm_detach_from_image / nv_vm_list_names (preset rm) */
 
@@ -51,6 +52,7 @@ static void apply_kv(NvConfig *c, char *key, char *val) {
     else if (strcmp(key, "proxy_port") == 0) c->proxy_port = atoi(val);
     else if (strcmp(key, "ssh_port") == 0) c->ssh_port = atoi(val);
     else if (strcmp(key, "ssh_user") == 0) set_str(c->ssh_user, sizeof(c->ssh_user), val);
+    else if (strcmp(key, "agent") == 0) set_str(c->agent, sizeof(c->agent), val);
 }
 
 int nv_config_parse_file(const char *path, NvConfig *c) {
@@ -91,11 +93,12 @@ int nv_config_write_file(const char *path, const NvConfig *c) {
              "guest_ip=%s\n"
              "proxy_port=%d\n"
              "ssh_port=%d\n"
-             "ssh_user=%s\n",
+             "ssh_user=%s\n"
+             "agent=%s\n",
              c->name, c->image, c->created, c->description, c->arch,
              c->kernel, c->initrd, c->rootfs, c->vcpu, c->memory_mb,
              c->cmdline, c->net, c->tap, c->host_ip, c->guest_ip,
-             c->proxy_port, c->ssh_port, c->ssh_user);
+             c->proxy_port, c->ssh_port, c->ssh_user, c->agent);
     return nv_write_file(path, buf);
 }
 
@@ -203,6 +206,11 @@ int nv_config_validate(const NvConfig *c, const char *bundle_dir, int require_fi
     }
     if (*c->ssh_user && !valid_ssh_user(c->ssh_user)) {
         snprintf(err, errsz, "invalid ssh_user= '%s'", c->ssh_user);
+        return -1;
+    }
+    if (*c->agent && !nv_agent_list_valid(c->agent)) {
+        snprintf(err, errsz, "invalid agent= '%s' (known: claude-code, codex, opencode, gemini, copilot; comma-separated)",
+                 c->agent);
         return -1;
     }
     if (require_files) {

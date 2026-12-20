@@ -3,7 +3,8 @@
 **Docker-like MicroVMs on Firecracker — native C, local-only, no external libraries.**
 
 NanoVM is a single C11 binary (libc + POSIX/Linux only — no libcurl, no JSON
-library, no ncurses) that drives [Firecracker](https://firecracker-microvm.github.io/)
+library, no ncurses; the proxy's optional TLS MITM additionally links
+OpenSSL when its headers are present at build time) that drives [Firecracker](https://firecracker-microvm.github.io/)
 MicroVMs the way Docker drives containers: familiar commands, an image/preset
 store on your disk, per-VM disk copies, snapshots, and a terminal dashboard —
 plus things Docker doesn't have for VMs, like full-memory snapshots you can
@@ -18,7 +19,7 @@ nanovm run -i --name demo ubuntu-fc     # boots in well under a second
 Verified end-to-end on this machine: Firecracker 1.12.1 + NanoVM booting
 Ubuntu 22.04 (Firecracker CI kernel + ext4 rootfs) to a serial root shell,
 interactive console commands, snapshot → stop → in-place restore → resumed VM,
-clone, and the proxy token-swap test in `tests/run_tests.sh` (59 checks).
+clone, and the proxy token-swap + MITM tests in `tests/run_tests.sh` (67 checks).
 
 ## Design
 
@@ -151,7 +152,7 @@ The only ways a VM disappears are the ones you type: `nanovm rm <vm>`
 | `wipe <vm>`, `wipe --vms`, `wipe --all [--yes]` | secure-erase a VM / all VMs / all NanoVM data |
 | `uninstall [--purge] [--yes]` | stop everything + remove installed binaries; `--purge` also erases all data |
 | `snapshot create/ls/rm/restore/fork <vm> …` | Firecracker full snapshots (`fork` = new stopped VM from a snapshot's disk; `rm` secure-erases the RAM dump) |
-| `proxy [start\|stop\|status]`, `net up/down <vm>` | egress proxy + tap |
+| `proxy [start\|stop\|restart\|status\|preset ls\|apply]`, `net up/down <vm>` | egress proxy + tap; agent presets (see below) |
 | `tui` | raw-terminal dashboard: `j/k` move, `s` start, `x` stop, `c` console, `p` proxy, `d` delete, `q` quit |
 | `doctor`, `completion bash` | diagnostics, shell completion |
 
@@ -188,15 +189,47 @@ the guest). The proxy, in `~/.config/nanovm/`:
   loopback/private/link-local (incl. `169.254.169.254` metadata, which is
   always refused) is denied — only a literal IP the operator allowlisted
   may be private. Connection children are capped (128) against floods.
-- HTTPS goes through `CONNECT` tunnels: allow/deny is enforced by hostname,
-  and the tunnel is end-to-end TLS — so tokens **inside** TLS cannot be
-  swapped without MITM (which would need a TLS stack; NanoVM has none by
-  design). For HTTPS APIs needing credential injection, run the guest's
-  traffic to the proxy as plain HTTP where possible, or terminate TLS with
-  a dedicated tool in front of the proxy later. This limitation is real and
-  documented, not hidden.
+- HTTPS goes through `CONNECT` tunnels: allow/deny and `connect_ports=`
+  are enforced by hostname/port. With **`mitm=on`** (builds with OpenSSL
+  headers — `nanovm doctor` reports it), the proxy terminates TLS for
+  allowlisted hosts using a local CA (`~/.config/nanovm/mitm-ca.crt`,
+  key 0600), swaps fake→real tokens inside, and re-encrypts upstream
+  with certificate verification — so HTTPS agent APIs get credential
+  injection too. Guests trust that CA via injection (system bundle +
+  `SSL_CERT_FILE`/`NODE_EXTRA_CA_CERTS` env). Without MITM, tunnels stay
+  end-to-end TLS and tokens inside cannot be swapped. Agent presets
+  (next section) turn MITM on and wire all of this up.
 - The proxy refuses to bind public addresses (it holds real tokens):
   loopback or RFC1918 only, unless `NANOVM_PROXY_ALLOW_PUBLIC=1`.
+
+### Agent presets (Claude Code, Codex, OpenCode, Gemini, Copilot)
+
+One command each side wires it all up — allowlist domains, fake-token
+env vars in the guest, real-token placeholders on the host, and MITM
+for HTTPS token swap:
+
+```sh
+# Host: merge allowlist rules + secret placeholders into your config
+nanovm proxy preset apply claude-code    # codex | opencode | gemini | copilot | dev
+$EDITOR ~/.config/nanovm/secrets.conf    # replace PUT_REAL_*_HERE with real keys (chmod 600)
+nanovm proxy restart
+
+# Guest VM: fake-token env + MITM CA baked in at create time
+nanovm run -i --net vsock --agent claude-code,codex ubuntu-fc
+```
+
+Inside the guest, `ANTHROPIC_API_KEY=nv-fake-anthropic-key` (etc.) is
+already exported via `/etc/profile.d/nanovm-agent.sh`; the proxy swaps
+it for the real key in `secrets.conf` on the way out — for plain HTTP
+headers *and* inside HTTPS when `mitm=on` (preset apply enables it).
+`--agent` takes a comma list (repeatable flag too) and is recorded in
+`vm.conf`; changing agents later means recreating the VM. The `dev`
+preset is proxy-only (npm/PyPI/Go/crates/distro archives, no tokens).
+Per-agent domains/env vars are listed by `nanovm proxy preset ls`,
+documented in [`presets/agents/README.md`](presets/agents/README.md)
+(with matching `*.conf` reference fragments), and defined once in
+`src/agents.c`. Caveat: tools that only trust built-in WebPKI roots
+ignore the injected CA — see that README's trust notes.
 
 Networking models:
 
@@ -315,16 +348,18 @@ pre-restore disk is kept as a backup until the load succeeds.
 make            # cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror …
 make install    # PREFIX=~/.local → ~/.local/bin/nanovm (DESTDIR= staging supported)
 make uninstall  # remove those binaries only; data/VMs kept (make purge = + erase all data)
-make test       # tests/run_tests.sh — 59 checks, no KVM/Firecracker needed
+make test       # tests/run_tests.sh — 67 checks, no KVM/Firecracker needed
                 # (needs python3 + curl for the proxy tests)
 ```
 
-No external libraries are linked: only libc and POSIX/Linux headers
-(sockets, `fork`/`exec`, termios, ioctls for reflink copies). The test suite
+Core NanoVM links only libc and POSIX/Linux headers (sockets,
+`fork`/`exec`, termios, ioctls for reflink copies); the one optional
+dependency is OpenSSL (`-lssl -lcrypto`), auto-detected for the proxy
+MITM (`WITH_OPENSSL=0` disables it). The test suite
 covers preset import/export, VM create/clone/ps/rm, dry-run Firecracker
 plans, `pull`'s API-later behaviour, the proxy (token swap visible upstream,
-absent fake token, no real token in logs, deny → 403), and a TUI smoke test
-under a pty.
+absent fake token, no real token in logs, deny → 403, HTTPS MITM swap when
+OpenSSL is present), agent preset apply, and a TUI smoke test under a pty.
 
 Check the allowlist without sending traffic: `nanovm proxy test <host>`
 (exit 0 = allowed), and `nanovm proxy status` summarizes policy, rule and
@@ -355,9 +390,12 @@ src/util.c     paths (~/.local/share/nanovm), reflink copy, names
 src/preset.c   preset.conf parse/write, import/export/init/list
 src/fc.c       Firecracker launch (pty/file stdio) + unix-socket HTTP client
 src/vm.c       VM lifecycle, console pump, snapshots, clone, logs
-src/proxy.c    HTTP proxy: rules, token substitution, CONNECT tunnels
+src/proxy.c    HTTP proxy: rules, token substitution, CONNECT tunnels,
+               optional OpenSSL TLS MITM, agent preset apply
+src/agents.c   built-in agent presets (domains + fake-token env vars)
 src/tui.c      raw-terminal dashboard (ANSI escapes, termios)
-presets/       preset format + examples (alpine-minimal skeleton, ubuntu-fc)
+presets/       preset format + examples (alpine-minimal skeleton, ubuntu-fc);
+               agents/ — per-agent preset reference fragments + README
 scripts/       make-ubuntu-fc.sh — build the verified bootable image;
                uninstall.sh — remove binaries (+ optionally erase all data)
 tests/         run_tests.sh
@@ -367,8 +405,8 @@ tests/         run_tests.sh
 
 - **Your API** for `nanovm pull` (serve preset folders over HTTP; NanoVM's
   format is ready for it).
-- TLS-terminating proxy mode for HTTPS credential injection (needs an
-  explicit decision: a TLS tool/library is out of scope for v1's "no
-  external libraries" rule).
+- Proxy TLS MITM exists as an *option* (OpenSSL build, `mitm=on`) for
+  HTTPS credential injection; making it default-on or dependency-free
+  remains an open decision.
 - vsock guest↔host channel, `exec` via a guest agent, aarch64 images
   (arch field + host-Firecracker matching already modelled).

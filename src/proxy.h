@@ -1,6 +1,8 @@
 #ifndef NANOVM_PROXY_H
 #define NANOVM_PROXY_H
 
+#include <stddef.h>
+
 /* MicroVM Proxy:  Internet <- Proxy (real tokens, rules) <- MicroVM (fake tokens)
  *
  * Runs on the host only. The guest is configured to use it as its HTTP
@@ -20,5 +22,16 @@ int nv_proxy_status(void);
 /* Print allow/deny verdict for a host (host[:port]) per proxy.conf rules.
  * Returns 0 if allowed, 1 if denied, 2 on usage error. Never prints secrets. */
 int nv_proxy_test(const char *host);
+/* Agent/dev presets: list them, or apply one (merges allow= rules into
+ * proxy.conf and adds missing fake->real placeholders to secrets.conf). */
+int nv_proxy_preset_list_cmd(void);
+int nv_proxy_preset_apply(const char *name);
+int nv_proxy_restart(void);
+/* Ensure the MITM CA exists in the config dir and return its cert path
+ * (static buffer), or NULL when MITM is not compiled in. Never prints
+ * key material; the key file is 0600. */
+const char *nv_proxy_ensure_ca(void);
+/* "mitm: on|off (compiled in|NOT compiled in), CA: <path|none>" into buf. */
+void nv_proxy_mitm_info(char *buf, size_t bufsz);
 
 #endif

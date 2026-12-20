@@ -39,7 +39,7 @@ static void usage(FILE *out) {
 "\n"
 "VMs  (Docker words, MicroVM meaning)\n"
 "  run [--name NAME] [--cpus N] [--memory MB] [--net none|proxy|tap|vsock] [--tap IF]\n"
-"      [--dry-run] [-d|--detach] [-i|--interactive] <image>\n"
+"      [--agent claude-code,codex,...] [--dry-run] [-d|--detach] [-i|--interactive] <image>\n"
 "                                       create + start. Default: detached.\n"
 "                                       -i attaches a writable serial console (Ctrl-C stops).\n"
 "  create [--name NAME] ... <image>     create without starting (prints the name)\n"
@@ -68,7 +68,10 @@ static void usage(FILE *out) {
 "\n"
 "Proxy  (Internet <- Proxy [real tokens] <- MicroVM [fake tokens])\n"
 "  proxy                                run proxy in foreground (config: ~/.config/nanovm/)\n"
-"  proxy start|stop|status|test <host>  manage daemon / check allowlist verdict\n"
+"  proxy start|stop|restart|status|test <host>  manage daemon / check allowlist verdict\n"
+"  proxy preset ls|apply <name>         agent presets (claude-code, codex, opencode,\n"
+"                                       gemini, copilot, dev): merge allowlist rules +\n"
+"                                       fake->real secret placeholders into proxy config\n"
 "  net up <vm> [--nat]                  create tap + host/guest IPs (sudo ip)\n"
 "  net down <vm>                        remove that setup\n"
 "\n"
@@ -108,6 +111,7 @@ static const char *first_positional(int argc, char **argv, int from) {
         if (a[0] == '-' && a[1] != '\0') {
             if (strcmp(a, "--name") == 0 || strcmp(a, "--cpus") == 0 ||
                 strcmp(a, "--memory") == 0 || strcmp(a, "--net") == 0 ||
+                strcmp(a, "--agent") == 0 ||
                 strcmp(a, "--tap") == 0 || strncmp(a, "--memory=", 9) == 0 ||
                 strncmp(a, "--cpus=", 7) == 0 || strncmp(a, "--name=", 7) == 0 ||
                 strncmp(a, "--net=", 6) == 0 || strncmp(a, "--tap=", 6) == 0) {
@@ -219,6 +223,11 @@ static int cmd_doctor(void) {
     char proxpath[1024];
     snprintf(proxpath, sizeof(proxpath), "%s/proxy.conf", nv_config_dir());
     printf("  proxy.conf: %s\n", nv_exists(proxpath) ? "present" : "absent (defaults: loopback listen, deny all)");
+    {
+        char mb[512];
+        nv_proxy_mitm_info(mb, sizeof(mb));
+        printf("  proxy %s\n", mb);
+    }
 
     char *img = nv_images_dir();
     printf("  images dir: %s\n", img);
@@ -504,6 +513,21 @@ static int cmd_uninstall(int argc, char **argv) {
     return 0;
 }
 
+/* Collect repeatable --agent a --agent b / --agent=a,b into a
+ * comma-separated list (validated later against the preset table). */
+static void collect_agent_values(int argc, char **argv, char *out, size_t outsz) {
+    out[0] = '\0';
+    for (int i = 2; i < argc; i++) {
+        const char *val = NULL;
+        if (strcmp(argv[i], "--agent") == 0 && i + 1 < argc) val = argv[++i];
+        else if (strncmp(argv[i], "--agent=", 8) == 0) val = argv[i] + 8;
+        else continue;
+        if (!val || !*val) continue;
+        if (*out) strncat(out, ",", outsz - strlen(out) - 1);
+        strncat(out, val, outsz - strlen(out) - 1);
+    }
+}
+
 static int cmd_run_create(int argc, char **argv, int is_create) {
     NvRunOpts opts;
     memset(&opts, 0, sizeof(opts));
@@ -518,6 +542,7 @@ static int cmd_run_create(int argc, char **argv, int is_create) {
     if (*val) opts.memory_mb = atoi(val);
     flag_value(argc, argv, "--net", opts.net, sizeof(opts.net));
     flag_value(argc, argv, "--tap", opts.tap, sizeof(opts.tap));
+    collect_agent_values(argc, argv, opts.agent, sizeof(opts.agent));
     char namebuf[128] = "";
     flag_value(argc, argv, "--name", namebuf, sizeof(namebuf));
 
@@ -572,6 +597,7 @@ static int cmd_run_create(int argc, char **argv, int is_create) {
         if (opts.memory_mb) c.memory_mb = opts.memory_mb;
         if (*opts.net) snprintf(c.net, sizeof(c.net), "%s", opts.net);
         if (*opts.tap) snprintf(c.tap, sizeof(c.tap), "%s", opts.tap);
+        if (*opts.agent) snprintf(c.agent, sizeof(c.agent), "%s", opts.agent);
         snprintf(c.name, sizeof(c.name), "%s", name);
         snprintf(c.image, sizeof(c.image), "%s", image);
         {
@@ -706,6 +732,17 @@ static int cmd_proxy(int argc, char **argv) {
     const char *sub = argv[2];
     if (arg_is(sub, "start")) return nv_proxy_start();
     if (arg_is(sub, "stop")) return nv_proxy_stop();
+    if (arg_is(sub, "restart")) return nv_proxy_restart();
+    if (arg_is(sub, "preset")) {
+        if (argc < 4) return nv_proxy_preset_list_cmd();
+        const char *psub = argv[3];
+        if (arg_is(psub, "ls") || arg_is(psub, "list")) return nv_proxy_preset_list_cmd();
+        if (arg_is(psub, "apply") || arg_is(psub, "add")) {
+            if (argc < 5) { fprintf(stderr, "usage: nanovm proxy preset apply <name>\n"); return 2; }
+            return nv_proxy_preset_apply(argv[4]);
+        }
+        return nv_proxy_preset_apply(psub); /* shorthand: proxy preset claude-code */
+    }
     if (arg_is(sub, "status")) return nv_proxy_status();
     if (arg_is(sub, "test")) {
         if (argc < 4) { fprintf(stderr, "usage: nanovm proxy test <host>\n"); return 2; }
@@ -721,7 +758,7 @@ static int cmd_proxy(int argc, char **argv) {
         if (!path) { fprintf(stderr, "usage: nanovm proxy --uds <unix-socket-path>\n"); return 2; }
         return nv_proxy_main(NULL, path);
     }
-    fprintf(stderr, "usage: nanovm proxy [start|stop|status|--foreground [--listen HOST:PORT]|--uds PATH]\n");
+    fprintf(stderr, "usage: nanovm proxy [start|stop|restart|status|preset ls|preset apply <name>|test <host>|--foreground [--listen HOST:PORT]|--uds PATH]\n");
     return 2;
 }
 
@@ -794,8 +831,9 @@ int main(int argc, char **argv) {
         if (!n) { fprintf(stderr, "usage: nanovm start <vm>\n"); return 2; }
         if (reject_extra("start", second_positional(argc, argv, 2))) return 2;
         if (has_flag(argc, argv, "--net", NULL) || has_flag(argc, argv, "--cpus", NULL) ||
-            has_flag(argc, argv, "--memory", NULL) || has_flag(argc, argv, "--name", NULL)) {
-            fprintf(stderr, "nanovm: warning: --net/--cpus/--memory/--name are create-time options and are "
+            has_flag(argc, argv, "--memory", NULL) || has_flag(argc, argv, "--name", NULL) ||
+            has_flag(argc, argv, "--agent", NULL)) {
+            fprintf(stderr, "nanovm: warning: --net/--cpus/--memory/--name/--agent are create-time options and are "
                             "IGNORED by start (the VM keeps its vm.conf values).\n"
                             "To change them: nanovm rm %s, then nanovm run with the new options.\n", n);
         }

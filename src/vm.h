@@ -17,6 +17,7 @@ typedef struct {
     int memory_mb;    /* 0 = inherit */
     char net[16];
     char tap[64];
+    char agent[256];    /* comma-separated agent presets (create-time guest injection) */
     int dry_run;
 } NvRunOpts;
 

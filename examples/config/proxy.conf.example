@@ -12,6 +12,27 @@ listen=127.0.0.1:3128
 # What happens when no rule matches a domain?
 default=deny
 
+# Easier alternative to hand-writing rules: agent presets!
+#   nanovm proxy preset apply claude-code   # Anthropic API + fake-token env in guests
+#   nanovm proxy preset apply codex         # OpenAI
+#   nanovm proxy preset apply opencode      # multi-provider
+#   nanovm proxy preset apply gemini        # Google
+#   nanovm proxy preset apply copilot       # GitHub Copilot
+#   nanovm proxy preset apply dev           # npm/PyPI/Go/crates/distros
+# (then fill in real keys in secrets.conf; see presets/agents/README.md)
+
+# TLS MITM for HTTPS token swap (needs a build with OpenSSL headers;
+# `nanovm doctor` reports whether MITM is compiled in). When on, the
+# proxy terminates CONNECT tunnels for allowlisted hosts, swaps
+# fake->real tokens inside, and re-encrypts upstream (verified).
+# Guests must trust ~/.config/nanovm/mitm-ca.crt (injected into VMs
+# created with --agent). Agent presets turn this on for you.
+#mitm=on
+
+# CONNECT tunnels may only target these ports (default 443 only) —
+# stops an allowed hostname being used to reach host:22, host:2375, …
+#connect_ports=443,8443
+
 # Domain rules. "*.example.com" matches subdomains. Deny always wins.
 # HTTPS CONNECT tunnels are allowed/denied by hostname the same way.
 allow=*.github.com

@@ -1,6 +1,8 @@
 #define _GNU_SOURCE 1
 #include "vm.h"
+#include "agents.h"
 #include "fc.h"
+#include "proxy.h"
 #include "util.h"
 
 #include <dirent.h>
@@ -371,6 +373,92 @@ static void guest_prep_vsock(const char *vmdir, const char *rootfs_path, int pro
     free(out);
 }
 
+/* Inject agent-preset guest config into a VM rootfs copy (debugfs, no
+ * mounting): /etc/profile.d/nanovm-agent.sh with FAKE token env vars
+ * (+ MITM CA trust vars when an MITM CA is available), the CA cert
+ * itself, and the CA appended to the system bundle when present.
+ * Best-effort: warns only, like guest_prep_vsock. */
+static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const char *agent_list) {
+    const char *ca_host = nv_proxy_ensure_ca(); /* NULL without OpenSSL build */
+    const char *ca_guest = ca_host ? "/etc/ssl/nanovm-ca.crt" : NULL;
+    char *script = nv_agent_profile_script(agent_list, ca_guest);
+    char scriptpath[1024], capath_tmp[1024], bundlepath[1024], cmdpath[1024];
+    snprintf(scriptpath, sizeof(scriptpath), "%s/.agent-profile", vmdir);
+    snprintf(capath_tmp, sizeof(capath_tmp), "%s/.agent-ca", vmdir);
+    snprintf(bundlepath, sizeof(bundlepath), "%s/.agent-bundle", vmdir);
+    snprintf(cmdpath, sizeof(cmdpath), "%s/.debugfs-agent-cmds", vmdir);
+    nv_write_file(scriptpath, script);
+    /* Append the MITM CA to a copy of the guest system bundle, if the
+     * image has one (Go/system-pool tools read it directly). */
+    int have_bundle = 0;
+    if (ca_host) {
+        char cmd[1400];
+        snprintf(cmd, sizeof(cmd), "dump /etc/ssl/certs/ca-certificates.crt %s", bundlepath);
+        char *argv[] = { "debugfs", "-R", cmd, (char *)rootfs_path, NULL };
+        char *out = NULL;
+        (void)run_capture(argv, &out);
+        free(out);
+        if (nv_file_size(bundlepath) > 0) {
+            char *cert = NULL;
+            if (nv_read_file(ca_host, &cert, NULL) == 0) {
+                FILE *bf = fopen(bundlepath, "ab");
+                if (bf) {
+                    fputc('\n', bf);
+                    fputs(cert, bf);
+                    fclose(bf);
+                    have_bundle = 1;
+                }
+                free(cert);
+            }
+        }
+        if (nv_copy_file(ca_host, capath_tmp) != 0) ca_host = NULL;
+    }
+
+    char cmds[8192];
+    cmds[0] = '\0';
+    strncat(cmds, "mkdir /etc/profile.d\n", sizeof(cmds) - strlen(cmds) - 1);
+    {
+        char line[1400];
+        snprintf(line, sizeof(line), "write %s /etc/profile.d/nanovm-agent.sh\n", scriptpath);
+        strncat(cmds, line, sizeof(cmds) - strlen(cmds) - 1);
+        strncat(cmds, "sif /etc/profile.d/nanovm-agent.sh mode 0100644\n", sizeof(cmds) - strlen(cmds) - 1);
+    }
+    if (ca_host) {
+        char line[1400];
+        strncat(cmds, "mkdir /usr/local/share/ca-certificates\n", sizeof(cmds) - strlen(cmds) - 1);
+        snprintf(line, sizeof(line), "write %s /usr/local/share/ca-certificates/nanovm-ca.crt\n", capath_tmp);
+        strncat(cmds, line, sizeof(cmds) - strlen(cmds) - 1);
+        snprintf(line, sizeof(line), "write %s /etc/ssl/nanovm-ca.crt\n", capath_tmp);
+        strncat(cmds, line, sizeof(cmds) - strlen(cmds) - 1);
+        if (have_bundle) {
+            strncat(cmds, "rm /etc/ssl/certs/ca-certificates.crt\n", sizeof(cmds) - strlen(cmds) - 1);
+            snprintf(line, sizeof(line), "write %s /etc/ssl/certs/ca-certificates.crt\n", bundlepath);
+            strncat(cmds, line, sizeof(cmds) - strlen(cmds) - 1);
+            strncat(cmds, "sif /etc/ssl/certs/ca-certificates.crt mode 0100644\n", sizeof(cmds) - strlen(cmds) - 1);
+        }
+    }
+    nv_write_file(cmdpath, cmds);
+    char *out = NULL;
+    char *argv[] = { "debugfs", "-w", "-f", cmdpath, (char *)rootfs_path, NULL };
+    int rc = run_capture(argv, &out);
+    unlink(scriptpath); unlink(capath_tmp); unlink(bundlepath); unlink(cmdpath);
+    free(script);
+    int ok = rc == 0 && debugfs_exists(rootfs_path, "/etc/profile.d/nanovm-agent.sh");
+    if (ok) {
+        printf("nanovm: agent preset(s) injected (%s): fake-token env in /etc/profile.d/nanovm-agent.sh\n",
+               agent_list);
+        if (ca_host)
+            printf("nanovm: MITM CA injected into the guest (host proxy will swap tokens on HTTPS to allowlisted APIs)\n");
+        else
+            fprintf(stderr,
+                    "nanovm: warning: no MITM CA available (build lacks OpenSSL): HTTPS agent APIs\n"
+                    "cannot have their tokens swapped inside TLS — allowlist still applies via CONNECT.\n");
+    } else {
+        fprintf(stderr, "nanovm: warning: agent injection failed:\n%s\n", out ? out : "(no output)");
+    }
+    free(out);
+}
+
 static int spawn_vsock_proxy(const char *vmdir, const NvConfig *c) {
     if (strcmp(c->net, "vsock") != 0) return 0;
     char udspath[1024];
@@ -454,6 +542,7 @@ int nv_vm_create(const char *name, const char *image, const NvRunOpts *opts) {
         if (opts->memory_mb > 0) c.memory_mb = opts->memory_mb;
         if (*opts->net) snprintf(c.net, sizeof(c.net), "%s", opts->net);
         if (*opts->tap) snprintf(c.tap, sizeof(c.tap), "%s", opts->tap);
+        if (*opts->agent) snprintf(c.agent, sizeof(c.agent), "%s", opts->agent);
     }
     /* Re-validate AFTER CLI overrides: --cpus 9999 / --net bogus must
      * fail here, at create time, not silently boot wrong. */
@@ -485,6 +574,8 @@ int nv_vm_create(const char *name, const char *image, const NvRunOpts *opts) {
     }
     if (strcmp(c.net, "vsock") == 0)
         guest_prep_vsock(vmdir, dstroot, c.proxy_port);
+    if (*c.agent)
+        guest_prep_agent(vmdir, dstroot, c.agent);
     /* Rewrite paths to this VM's own copies where applicable. */
     snprintf(c.name, sizeof(c.name), "%s", name);
     snprintf(c.image, sizeof(c.image), "%s", image);

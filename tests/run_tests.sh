@@ -64,6 +64,10 @@ OUT=$(run create --name badnet --net bogus myimg 2>&1); rc=$?
 check "create --net bogus rejected (post-opts validation)" "[ $rc -ne 0 ] && [ ! -d '$NANOVM_HOME/vms/badnet' ]"
 OUT=$(run create --name badcpu --cpus 9999 myimg 2>&1); rc=$?
 check "create --cpus 9999 rejected" "[ $rc -ne 0 ] && [ ! -d '$NANOVM_HOME/vms/badcpu' ]"
+OUT=$(run create --name badagent --agent not-an-agent myimg 2>&1); rc=$?
+check "create --agent bogus rejected" "[ $rc -ne 0 ] && [ ! -d '$NANOVM_HOME/vms/badagent' ]"
+OUT=$(run create --name agentvm --agent claude-code,codex myimg 2>&1); rc=$?
+check "create --agent records agents in vm.conf" "[ $rc -eq 0 ] && grep -q '^agent=claude-code,codex' '$NANOVM_HOME/vms/agentvm/vm.conf'"
 OUT=$(run run myimg apt-get-update 2>&1); rc=$?
 check "run with trailing guest command rejected loudly (no exec yet)" "[ $rc -ne 0 ] && echo \"\$OUT\" | grep -qi 'unexpected argument'"
 OUT=$(run cp test1 whatever 2>&1); rc=$?
@@ -106,6 +110,19 @@ OUT=$(run import "$TMP/work/exported" --name myimg-copy 2>&1); check "re-import 
 echo "== pull: API later, local-only now =="
 OUT=$(run pull some-remote-preset 2>&1); rc=$?
 check "pull explains API-not-wired-yet" "echo \"\$OUT\" | grep -qi 'not wired yet' && [ $rc -ne 0 ]"
+
+echo "== proxy presets: one-command agent allowlists + secret placeholders =="
+OUT=$(run proxy preset ls 2>&1)
+check "proxy preset ls lists agents + dev" "echo \"\$OUT\" | grep -q claude-code && echo \"\$OUT\" | grep -q opencode && echo \"\$OUT\" | grep -q '^dev'"
+OUT=$(run proxy preset apply claude-code 2>&1); rc=$?
+check "preset apply claude-code creates proxy.conf + secrets.conf" "[ $rc -eq 0 ] && grep -q '^allow=api.anthropic.com' '$NANOVM_CONFIG/proxy.conf' && grep -q 'sub=nv-fake-anthropic-key=' '$NANOVM_CONFIG/secrets.conf'"
+SECMODE=$(stat -c %a "$NANOVM_CONFIG/secrets.conf" 2>/dev/null)
+check "preset-created secrets.conf is mode 600" "[ \"$SECMODE\" = 600 ]"
+OUT=$(run proxy preset apply codex 2>&1); rc=$?
+NDUP=$(grep -c '^allow=api.anthropic.com' "$NANOVM_CONFIG/proxy.conf")
+check "second preset merges without duplicating rules" "[ $rc -eq 0 ] && [ \"$NDUP\" = 1 ] && grep -q 'sub=nv-fake-openai-key=' '$NANOVM_CONFIG/secrets.conf'"
+OUT=$(run proxy preset apply not-a-preset 2>&1); rc=$?
+check "unknown preset rejected with list" "[ $rc -ne 0 ] && echo \"\$OUT\" | grep -q 'unknown preset'"
 
 echo "== proxy: allow/deny + fake->real token swap =="
 freep() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'; }
@@ -212,6 +229,88 @@ PYEOF
 check "vsock-UDS proxy swaps fake token for real (upstream received it)" "grep -q REAL_SECRET_123 '$TMP/upstream_auth2.txt'"
 check "vsock-UDS response does not echo the real token back" "! echo \"\$OUT\" | grep -q REAL_SECRET_123"
 kill "$PROXYPID2" "$UPID2" 2>/dev/null; wait "$PROXYPID2" 2>/dev/null; wait "$UPID2" 2>/dev/null
+
+echo "== proxy MITM: token swap inside HTTPS (needs OpenSSL build + openssl cli) =="
+if command -v openssl >/dev/null 2>&1 && "$BIN" doctor 2>/dev/null | grep -q 'compiled in,'; then
+cat > "$TMP/mitm_test.py" <<'PYEOF'
+import os, socket, subprocess, sys, time, ssl
+BIN, T = sys.argv[1], sys.argv[2]
+os.makedirs(T, exist_ok=True)
+def freeport():
+    s=socket.socket(); s.bind(("127.0.0.1",0)); p=s.getsockname()[1]; s.close(); return p
+PPORT, UPORT = freeport(), freeport()
+conf = os.path.join(T, "conf"); os.makedirs(conf, exist_ok=True)
+open(os.path.join(T,"san.ext"),"w").write("subjectAltName=IP:127.0.0.1\n")
+dn = subprocess.DEVNULL
+subprocess.check_call(["openssl","req","-x509","-newkey","rsa:2048","-keyout",f"{T}/ca.key","-out",f"{T}/ca.crt","-days","2","-nodes","-subj","/CN=TestCA"], stdout=dn, stderr=dn)
+subprocess.check_call(["openssl","req","-newkey","rsa:2048","-keyout",f"{T}/srv.key","-out",f"{T}/srv.csr","-nodes","-subj","/CN=127.0.0.1"], stdout=dn, stderr=dn)
+subprocess.check_call(["openssl","x509","-req","-in",f"{T}/srv.csr","-CA",f"{T}/ca.crt","-CAkey",f"{T}/ca.key","-CAcreateserial","-out",f"{T}/srv.crt","-days","2","-extfile",f"{T}/san.ext"], stdout=dn, stderr=dn)
+open(os.path.join(conf,"proxy.conf"),"w").write(f"listen=127.0.0.1:{PPORT}\ndefault=deny\nallow=127.0.0.1\nmitm=on\nconnect_ports=443,{UPORT}\n")
+open(os.path.join(conf,"secrets.conf"),"w").write("sub=FAKE_TOKEN_FOR_TEST=>REAL_SECRET_123\n")
+os.chmod(os.path.join(conf,"secrets.conf"),0o600)
+srv = '''
+import ssl, socket, sys
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(sys.argv[2], sys.argv[3])
+ls = socket.socket(); ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+ls.bind(("127.0.0.1", int(sys.argv[1]))); ls.listen(1)
+conn, _ = ls.accept()
+s = ctx.wrap_socket(conn, server_side=True)
+data = b""
+while b"\\r\\n\\r\\n" not in data:
+    chunk = s.recv(4096)
+    if not chunk: break
+    data += chunk
+auth = ""
+for line in data.decode(errors="replace").split("\\r\\n"):
+    if line.lower().startswith("authorization:"):
+        auth = line.split(":",1)[1].strip()
+open(sys.argv[4],"w").write(auth)
+body = ("auth=" + auth).encode()
+s.sendall(b"HTTP/1.1 200 OK\\r\\nContent-Type: text/plain\\r\\nContent-Length: " + str(len(body)).encode() + b"\\r\\n\\r\\n" + body)
+s.close(); ls.close()
+'''
+open(os.path.join(T,"upstream.py"),"w").write(srv)
+up = subprocess.Popen([sys.executable, os.path.join(T,"upstream.py"), str(UPORT), f"{T}/srv.crt", f"{T}/srv.key", f"{T}/auth.txt"])
+env = dict(os.environ, NANOVM_HOME=f"{T}/home", NANOVM_CONFIG=conf, SSL_CERT_FILE=f"{T}/ca.crt")
+proxy = subprocess.Popen([BIN,"proxy","--foreground","--listen",f"127.0.0.1:{PPORT}"], env=env, stdout=open(f"{T}/proxy.log","wb"), stderr=subprocess.STDOUT)
+ok = False
+try:
+    for _ in range(50):
+        try:
+            s=socket.create_connection(("127.0.0.1",PPORT),timeout=.3); s.close(); break
+        except OSError: time.sleep(.1)
+    ca = os.path.join(conf,"mitm-ca.crt")
+    s = socket.create_connection(("127.0.0.1",PPORT),timeout=5)
+    s.sendall(f"CONNECT 127.0.0.1:{UPORT} HTTP/1.1\r\nHost: 127.0.0.1:{UPORT}\r\n\r\n".encode())
+    resp = b""
+    while b"\r\n\r\n" not in resp: resp += s.recv(4096)
+    ctx = ssl.create_default_context(cafile=ca)
+    ss = ctx.wrap_socket(s, server_hostname="127.0.0.1")
+    ss.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer FAKE_TOKEN_FOR_TEST\r\nConnection: close\r\n\r\n")
+    data = b""; ss.settimeout(8)
+    try:
+        while True:
+            c = ss.recv(4096)
+            if not c: break
+            data += c
+    except Exception:
+        pass
+    up.wait(timeout=10)
+    seen = open(f"{T}/auth.txt").read()
+    ok = (seen == "Bearer REAL_SECRET_123" and "REAL_SECRET_123" not in data.decode(errors="replace"))
+finally:
+    proxy.terminate()
+    try: proxy.wait(timeout=3)
+    except Exception: proxy.kill()
+print("MITM_SWAP_OK:", ok)
+sys.exit(0 if ok else 1)
+PYEOF
+OUT=$(python3 "$TMP/mitm_test.py" "$BIN" "$TMP/mitmtest" 2>&1); rc=$?
+check "MITM swaps fake->real inside HTTPS, echo filtered back" "[ $rc -eq 0 ] && echo \"\$OUT\" | grep -q 'MITM_SWAP_OK: True'"
+else
+  ok "MITM test skipped (needs OpenSSL build + openssl CLI)"
+fi
 
 echo "== share: graceful errors (live vsock transfer is tested manually) =="
 OUT=$(run share ls nosuchvm /root 2>&1); rc=$?
