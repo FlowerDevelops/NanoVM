@@ -576,6 +576,22 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
     free(unit);
     int ok = rc == 0 && debugfs_exists(rootfs_path, "/etc/profile.d/nanovm-agent.sh") &&
              debugfs_exists(rootfs_path, "/usr/local/lib/nanovm/install-agents.sh");
+    if (ok && ca_host) {
+        /* The unit points curl/npm at this file via CURL_CA_BUNDLE etc.:
+         * if the write silently failed, every guest HTTPS fetch dies
+         * with curl error 77 — surface that HERE, not at boot. */
+        char checkpath[1024], cmd[1400];
+        snprintf(checkpath, sizeof(checkpath), "%s/.agent-ca-check", vmdir);
+        snprintf(cmd, sizeof(cmd), "dump /etc/ssl/nanovm-ca.crt %s", checkpath);
+        char *argv2[] = { "debugfs", "-R", cmd, (char *)rootfs_path, NULL };
+        char *out2 = NULL;
+        (void)run_capture(argv2, &out2);
+        free(out2);
+        ok = nv_file_size(checkpath) > 0;
+        unlink(checkpath);
+        if (!ok)
+            fprintf(stderr, "nanovm: warning: MITM CA file did not land in the guest (/etc/ssl/nanovm-ca.crt)\n");
+    }
     if (ok) {
         printf("nanovm: agent preset(s) injected (%s): fake-token env in /etc/profile.d/nanovm-agent.sh\n",
                agent_list);
@@ -899,6 +915,7 @@ static int wait_for_agent_clis(const char *vmdir, const char *agent_list, int pt
     fflush(stdout);
     time_t start = time(NULL);
     long last_check = -2, last_progress = -1;
+    int progress_pending = 0; /* a progress line without trailing newline is on screen */
     char missing[256] = "";
     int have_missing = 0;
     int result = -1; /* -1 timeout, 0 interrupted, 1 installed */
@@ -913,10 +930,13 @@ static int wait_for_agent_clis(const char *vmdir, const char *agent_list, int pt
                 ssize_t n = read(pty_master, buf, sizeof(buf));
                 if (n > 0) {
                     /* End any pending progress line before console output
-                     * so the two don't garble into each other mid-line. */
-                    if (last_progress >= 0) {
+                     * so the two don't garble into each other mid-line.
+                     * (Do NOT reset last_progress: that re-armed the
+                     * per-second repaint every 200ms loop while console
+                     * output streamed, spamming the same second forever.) */
+                    if (progress_pending) {
                         (void)!write(STDOUT_FILENO, "\n", 1);
-                        last_progress = -1;
+                        progress_pending = 0;
                     }
                     ssize_t off = 0;
                     while (off < n) {
@@ -937,6 +957,7 @@ static int wait_for_agent_clis(const char *vmdir, const char *agent_list, int pt
                    have_missing ? missing : "starting…", elapsed);
             fflush(stdout);
             last_progress = elapsed;
+            progress_pending = 1;
         }
         if (elapsed - last_check < 2) continue;
         last_check = elapsed;
