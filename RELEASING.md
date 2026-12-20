@@ -23,6 +23,24 @@ Instead:
   upload` (or the web UI) to publish already-signed files exposes nothing
   secret — GitHub sees the same public bytes every user downloads.
 
+## Release signing key (public)
+
+- **Fingerprint:** `1B38 399B 7B79 9B71 F01D E258 635A D649 FC38 9D5F`
+  (no-spaces: `1B38399B7B799B71F01DE258635AD649FC389D5F`)
+- **Key ID:** `635AD649FC389D5F` — **UID:** `NanoVM Releases <nanovm@flowerdev.nl>`
+- **Keyserver:** <https://keys.openpgp.org/vks/v1/by-fingerprint/1B38399B7B799B71F01DE258635AD649FC389D5F>
+  (also findable via `keys.openpgp.org` search for `nanovm@flowerdev.nl`)
+- **In this repo:** [`keys/nanovm-release-signing.asc`](keys/nanovm-release-signing.asc),
+  also shipped inside every release tarball.
+
+**Check both copies.** The repo file is convenient and works offline, but
+anyone who can edit the repo could replace it — so fetch the keyserver
+copy too and confirm *both* show the pinned fingerprint above before
+trusting a signature. `scripts/install-release.sh` does exactly this:
+it requires the imported key's fingerprint to equal the pin (hardcoded
+in that script), cross-checks against keys.openpgp.org when online,
+verifies **both** detached signatures, and only then checks SHA256SUMS.
+
 ## One-time maintainer setup (PGP, ideally hardware-backed)
 
 Best option: a hardware token (e.g. YubiKey) holding a signing subkey,
@@ -36,8 +54,10 @@ KEYID=$(gpg --list-keys --with-colons | awk -F: '/^pub/{print $5; exit}')
 echo "key id: $KEYID"   # publish the fingerprint somewhere users trust
 
 # Publish the PUBLIC key (never the secret part, anywhere):
-gpg --armor --export "$KEYID" > nanovm-release-pubkey.asc
-gpg --keyserver hkps://keys.openpgp.org --send-keys "$KEYID"   # optional
+# current key is already at keys.openpgp.org (see "Release signing key"
+# above) and in keys/nanovm-release-signing.asc in this repo.
+gpg --armor --export "$KEYID" > keys/nanovm-release-signing.asc
+gpg --keyserver hkps://keys.openpgp.org --send-keys "$KEYID"
 
 # Optional but recommended: encrypted offline backup of the secret key
 # on removable media, then remove working copies you don't need.
@@ -84,12 +104,21 @@ availability/trust of the hosting itself.
 ## Verifying a release (users)
 
 ```sh
-# 1. Import the maintainer's public key (fingerprint from the project page):
-gpg --import nanovm-release-pubkey.asc
-# 2. Verify the detached signature, then the checksum:
+# 0. Get the maintainer key from BOTH sources and check the fingerprint
+#    on each equals the pin above (stop if either differs):
+#    a) the copy in this repo:      keys/nanovm-release-signing.asc
+#    b) the independent keyserver copy:
+curl -fsSL 'https://keys.openpgp.org/vks/v1/by-fingerprint/1B38399B7B799B71F01DE258635AD649FC389D5F' \
+  -o /tmp/nanovm-release-signing.asc
+gpg --show-keys --with-fingerprint keys/nanovm-release-signing.asc /tmp/nanovm-release-signing.asc
+# 1. Import it, then verify BOTH detached signatures, then the checksum:
+gpg --import keys/nanovm-release-signing.asc
 gpg --verify nanovm-0.2.0.tar.gz.asc nanovm-0.2.0.tar.gz
+gpg --verify SHA256SUMS.asc SHA256SUMS
 sha256sum -c SHA256SUMS
-# 3. Install (re-verifies both checks, then builds + installs):
+# 2. Install (re-verifies the pinned fingerprint against BOTH the repo
+#    key and keys.openpgp.org, verifies both signatures + checksum,
+#    then builds + installs):
 scripts/install-release.sh nanovm-0.2.0.tar.gz
 ```
 
@@ -100,6 +129,9 @@ maintainer's published fingerprint — is the trust anchor, not the host
 that served the file.
 
 Never commit or upload anywhere: GPG secret keys, key passphrases, or
-`~/.config/nanovm/secrets.conf` (proxy real tokens). Key rotation = generate
-a new key, publish the new fingerprint, sign new releases with it; old
-releases keep verifying against the old key.
+`~/.config/nanovm/secrets.conf` (proxy real tokens). (Committing the
+*public* key in `keys/` is intended.) Key rotation = generate a new key,
+publish it at keys.openpgp.org, replace `keys/nanovm-release-signing.asc`,
+and update the pinned fingerprint in this file, `README.md`, and
+`scripts/install-release.sh` in the same commit; old releases keep
+verifying against the old key (pin per-release notes when rotating).

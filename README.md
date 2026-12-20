@@ -19,7 +19,7 @@ nanovm run -i --name demo ubuntu-fc     # boots in well under a second
 Verified end-to-end on this machine: Firecracker 1.12.1 + NanoVM booting
 Ubuntu 22.04 (Firecracker CI kernel + ext4 rootfs) to a serial root shell,
 interactive console commands, snapshot → stop → in-place restore → resumed VM,
-clone, and the proxy token-swap + MITM tests in `tests/run_tests.sh` (71 checks).
+clone, and the proxy token-swap + MITM tests in `tests/run_tests.sh` (72 checks).
 
 ## Design
 
@@ -384,7 +384,7 @@ pre-restore disk is kept as a backup until the load succeeds.
 make            # cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror …
 make install    # PREFIX=~/.local → ~/.local/bin/nanovm (DESTDIR= staging supported)
 make uninstall  # remove those binaries only; data/VMs kept (make purge = + erase all data)
-make test       # tests/run_tests.sh — 71 checks, no KVM/Firecracker needed
+make test       # tests/run_tests.sh — 72 checks, no KVM/Firecracker needed
                 # (needs python3 + curl for the proxy tests)
 ```
 
@@ -411,12 +411,20 @@ make release        # = scripts/release.sh → dist/nanovm-<ver>.tar.gz
 The maintainer's PGP private key **never leaves their own machine** — it is
 never uploaded to GitHub/CI. Local signing is authoritative; CI (on
 `vX.Y.Z` tags) only tests and publishes clearly-labelled *unsigned*
-artifacts, and the maintainer uploads the signed files themselves. Users
-verify with `gpg --verify` + `scripts/install-release.sh`, which checks
-both signature and checksum before building. Full guide:
-[`RELEASING.md`](RELEASING.md). With no secret key present the build still
-produces a checksum-only tarball and warns loudly; `NANOVM_REQUIRE_SIGN=1`
-makes unsigned releases fail.
+artifacts, and the maintainer uploads the signed files themselves.
+
+**Release signing key (public):** fingerprint
+`1B38399B7B799B71F01DE258635AD649FC389D5F`
+([keys.openpgp.org](https://keys.openpgp.org/vks/v1/by-fingerprint/1B38399B7B799B71F01DE258635AD649FC389D5F),
+copy in [`keys/nanovm-release-signing.asc`](keys/nanovm-release-signing.asc)).
+**Check both copies:** import the key from the repo file *and* fetch it
+from keys.openpgp.org, confirm both show the pinned fingerprint, then
+verify both detached signatures (`*.tar.gz.asc` and `SHA256SUMS.asc`)
+and the checksum. `scripts/install-release.sh` does all of this for
+you (pinned fingerprint enforced; keyserver cross-check when online)
+before building. Full guide: [`RELEASING.md`](RELEASING.md). With no
+secret key present the build still produces a checksum-only tarball and
+warns loudly; `NANOVM_REQUIRE_SIGN=1` makes unsigned releases fail.
 
 ## Layout
 
@@ -432,6 +440,7 @@ src/agents.c   built-in agent presets (domains + fake-token env vars)
 src/tui.c      raw-terminal dashboard (ANSI escapes, termios)
 presets/       preset format + examples (alpine-minimal skeleton, ubuntu-fc);
                agents/ — per-agent preset reference fragments + README
+keys/          release signing PUBLIC key (fingerprint pinned in RELEASING.md)
 scripts/       make-ubuntu-fc.sh — build the verified bootable image;
                uninstall.sh — remove binaries (+ optionally erase all data)
 tests/         run_tests.sh

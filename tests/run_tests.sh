@@ -28,6 +28,7 @@ OUT=$(run --help 2>&1);    check "help lists commands" "echo \"\$OUT\" | grep -q
 check "help lists wipe + uninstall" "echo \"\$OUT\" | grep -q 'wipe --all' && echo \"\$OUT\" | grep -q 'uninstall'"
 OUT=$(run doctor 2>&1);    check "doctor runs" "echo \"\$OUT\" | grep -qi firecracker"
 OUT=$(run completion bash 2>&1); check "bash completion" "echo \"\$OUT\" | grep -q _nanovm"
+check "release signing key shipped, pinned, and cross-linked" "[ -f '$ROOT/keys/nanovm-release-signing.asc' ] && grep -q 'BEGIN PGP PUBLIC KEY BLOCK' '$ROOT/keys/nanovm-release-signing.asc' && grep -q '1B38399B7B799B71F01DE258635AD649FC389D5F' '$ROOT/RELEASING.md' && grep -q '1B38399B7B799B71F01DE258635AD649FC389D5F' '$ROOT/scripts/install-release.sh' && grep -q 'keys.openpgp.org' '$ROOT/README.md' && grep -q 'keys.openpgp.org' '$ROOT/RELEASING.md'"
 
 echo "== presets / images (make your own) =="
 run preset init "$TMP/work/myimg" --name myimg >/dev/null 2>&1

@@ -47,7 +47,7 @@ STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT INT TERM
 PKG="$STAGE/nanovm-$VER"
 mkdir -p "$PKG"
-for f in src guest presets scripts examples tests Makefile README.md LICENSE RELEASING.md VERSION .gitignore nanovm; do
+for f in src guest presets scripts examples tests keys Makefile README.md LICENSE RELEASING.md VERSION .gitignore nanovm; do
   cp -R "$f" "$PKG/"
 done
 # Built objects / stray test dirs must not leak into a release.
