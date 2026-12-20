@@ -23,6 +23,13 @@
 #include <time.h>
 #include <unistd.h>
 
+/* ---- folder sharing (on-demand, vsock) — forward decls used by the
+ * agent-wait path in nv_vm_start, defined with the share code below --- */
+typedef struct { char type; long long size; char name[512]; } ShareEntry;
+static int share_list_remote(const char *vmdir, const char *guestpath,
+                             ShareEntry **out, int *count_out, int quiet);
+static int share_connect_fd(const char *vmdir, int quiet);
+
 static int cmp_str(const void *a, const void *b) {
     return strcmp(*(char *const *)a, *(char *const *)b);
 }
@@ -407,6 +414,7 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
                 "[Unit]\n"
                 "Description=NanoVM agent CLI auto-installer (first boot)\n"
                 "After=network.target%s\n"
+                "Before=getty.target\n"
                 "%s"
                 "[Service]\n"
                 "Type=oneshot\n"
@@ -803,6 +811,120 @@ static void print_dry_run(const NvConfig *c, const char *vmdir) {
     free(boot); free(mach); free(drive);
 }
 
+/* Wait until the guest's agent CLIs actually appear in /usr/local/bin
+ * (polling the share agent every 2s), draining the serial console to
+ * the terminal meanwhile. Returns 1 = installed, 0 = interrupted by
+ * the user, -1 = timed out (15 min). */
+static volatile sig_atomic_t g_wait_stop = 0;
+static void wait_sigint_handler(int sig) { (void)sig; g_wait_stop = 1; }
+
+static int wait_for_agent_clis(const char *vmdir, const char *agent_list, int pty_master) {
+    char expected[16][64];
+    int nexp = 0;
+    char *copy = nv_xstrdup(agent_list);
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, ",", &save); tok && nexp < 16; tok = strtok_r(NULL, ",", &save)) {
+        tok = nv_trim(tok);
+        const NvAgentPreset *a = nv_agent_lookup(tok);
+        if (!a || !a->cli) continue;
+        int dup = 0;
+        for (int i = 0; i < nexp; i++)
+            if (!strcmp(expected[i], a->cli)) dup = 1;
+        if (!dup) snprintf(expected[nexp++], sizeof(expected[0]), "%s", a->cli);
+    }
+    free(copy);
+    if (nexp == 0) return 1;
+
+    struct termios orig;
+    int have_term = pty_master >= 0 && isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &orig) == 0;
+    if (have_term) {
+        struct termios raw = orig;
+        raw.c_lflag &= ~(unsigned)(ICANON | ECHO);
+        raw.c_cc[VMIN] = 0;
+        raw.c_cc[VTIME] = 1;
+        tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+    }
+    struct sigaction sa, oldint, oldterm;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = wait_sigint_handler;
+    sigaction(SIGINT, &sa, &oldint);
+    sigaction(SIGTERM, &sa, &oldterm);
+    g_wait_stop = 0;
+
+    printf("\nnanovm: waiting for agent CLI(s) to install in the guest (%s)...\n", agent_list);
+    fflush(stdout);
+    time_t start = time(NULL);
+    long last_check = -2, last_progress = -15;
+    int result = -1; /* -1 timeout, 0 interrupted, 1 installed */
+    int done = 0;
+    while (!g_wait_stop && !done) {
+        long elapsed = (long)(time(NULL) - start);
+        if (elapsed >= 900) break;
+        if (pty_master >= 0) {
+            struct pollfd pfd = { .fd = pty_master, .events = POLLIN, .revents = 0 };
+            if (poll(&pfd, 1, 200) > 0 && (pfd.revents & POLLIN)) {
+                char buf[4096];
+                ssize_t n = read(pty_master, buf, sizeof(buf));
+                if (n > 0) {
+                    ssize_t off = 0;
+                    while (off < n) {
+                        ssize_t w = write(STDOUT_FILENO, buf + off, (size_t)(n - off));
+                        if (w <= 0) break;
+                        off += w;
+                    }
+                }
+            }
+        } else {
+            usleep(200000);
+        }
+        if (elapsed - last_check < 2) continue;
+        last_check = elapsed;
+        ShareEntry *entries = NULL;
+        int nent = 0;
+        if (share_list_remote(vmdir, "/usr/local/bin", &entries, &nent, 1) != 0)
+            continue; /* share agent not up yet */
+        char missing[256] = "";
+        int nmissing = 0;
+        for (int i = 0; i < nexp; i++) {
+            int found = 0;
+            for (int j = 0; j < nent; j++)
+                if (!strcmp(entries[j].name, expected[i])) found = 1;
+            if (!found) {
+                if (nmissing) strncat(missing, ", ", sizeof(missing) - strlen(missing) - 1);
+                strncat(missing, expected[i], sizeof(missing) - strlen(missing) - 1);
+                nmissing++;
+            }
+        }
+        free(entries);
+        if (nmissing == 0) {
+            result = 1;
+            done = 1;
+            break;
+        }
+        if (elapsed - last_progress >= 15) {
+            printf("\rnanovm: still installing (%s) — %lds elapsed   ", missing, elapsed);
+            fflush(stdout);
+            last_progress = elapsed;
+        }
+    }
+    if (g_wait_stop) result = 0;
+    sigaction(SIGINT, &oldint, NULL);
+    sigaction(SIGTERM, &oldterm, NULL);
+    if (have_term) tcsetattr(STDIN_FILENO, TCSANOW, &orig);
+    if (result == 1)
+        printf("\nnanovm: agent CLI(s) installed.\n");
+    else if (result == 0)
+        printf("\nnanovm: interrupted while waiting for agent CLIs (they keep installing in the guest)\n");
+    else
+        fprintf(stderr,
+                "\nnanovm: timed out after 15m waiting for agent CLIs (%s).\n"
+                "Inside the guest: journalctl -u nanovm-agent-install -e\n"
+                "Retry there: systemctl start nanovm-agent-install\n",
+                agent_list);
+    fflush(stdout);
+    return result;
+}
+
 int nv_vm_start(const char *name, int interactive, int dry_run) {
     NvConfig c;
     char vmdir[1024];
@@ -910,6 +1032,15 @@ int nv_vm_start(const char *name, int interactive, int dry_run) {
         fprintf(stderr, "nanovm: warning: host vsock proxy listener failed to start (see %s/proxy.log); guest internet via proxy will not work\n", vmdir);
     if (interactive) {
         printf("nanovm: VM '%s' running. Ctrl-C stops it (no detach in interactive mode).\n", name);
+        if (*c.agent && strcmp(c.net, "vsock") == 0) {
+            int wr = wait_for_agent_clis(vmdir, c.agent, pty_master);
+            if (wr == 0) {
+                /* Interrupted during the wait: same as Ctrl-C at the pump. */
+                close(pty_master);
+                nv_vm_stop(name, 0);
+                return 0;
+            }
+        }
         int rc = nv_vm_pump_console(pty_master, fcpid);
         close(pty_master);
         /* Guest/host asked us to exit: stop the VM cleanly. */
@@ -917,6 +1048,8 @@ int nv_vm_start(const char *name, int interactive, int dry_run) {
         return rc;
     }
     printf("Started '%s' (firecracker pid %d)\n", name, (int)fcpid);
+    if (*c.agent)
+        printf("  agents  : %s installing on first boot inside the guest (logs: journalctl -u nanovm-agent-install)\n", c.agent);
     printf("  console : nanovm console %s\n", name);
     printf("  logs    : nanovm logs -f %s\n", name);
     printf("  stop    : nanovm stop %s\n", name);
@@ -1382,37 +1515,51 @@ int nv_vm_ssh(const char *name, const char *remote_cmd) {
 
 #define NV_SHARE_PORT 4096
 
-static FILE *share_connect(const char *vmdir) {
+static int share_connect_fd(const char *vmdir, int quiet) {
     char path[1024];
     snprintf(path, sizeof(path), "%s/vsock.sock", vmdir);
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return NULL;
+    if (fd < 0) return -1;
     struct timeval tv; tv.tv_sec = 30; tv.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    if (strlen(path) >= sizeof(addr.sun_path)) { close(fd); return NULL; }
+    if (strlen(path) >= sizeof(addr.sun_path)) { close(fd); return -1; }
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        fprintf(stderr, "nanovm share: cannot connect to %s (is the VM running with net=vsock?)\n", path);
+        if (!quiet)
+            fprintf(stderr, "nanovm share: cannot connect to %s (is the VM running with net=vsock?)\n", path);
         close(fd);
-        return NULL;
+        return -1;
     }
     FILE *f = fdopen(fd, "r+");
-    if (!f) { close(fd); return NULL; }
+    if (!f) { close(fd); return -1; }
     fprintf(f, "CONNECT %d\n", NV_SHARE_PORT);
     fflush(f);
     char line[256];
     if (!fgets(line, sizeof(line), f) || strncmp(line, "OK", 2) != 0) {
-        fprintf(stderr,
-                "nanovm share: guest share agent not reachable.\n"
-                "The VM must be running with net=vsock and have nanovm-share injected\n"
-                "(VMs created before this feature: recreate with --net vsock).\n");
+        if (!quiet)
+            fprintf(stderr,
+                    "nanovm share: guest share agent not reachable.\n"
+                    "The VM must be running with net=vsock and have nanovm-share injected\n"
+                    "(VMs created before this feature: recreate with --net vsock).\n");
         fclose(f);
-        return NULL;
+        return -1;
     }
+    /* Detach a dup'd fd from the stdio stream (handshake line consumed;
+     * nothing beyond "OK" is buffered by the guest yet). */
+    int outfd = dup(fd);
+    fclose(f);
+    return outfd;
+}
+
+static FILE *share_connect(const char *vmdir) {
+    int fd = share_connect_fd(vmdir, 0);
+    if (fd < 0) return NULL;
+    FILE *f = fdopen(fd, "r+");
+    if (!f) close(fd);
     return f;
 }
 
@@ -1518,8 +1665,6 @@ static int share_push_rec(const char *vmdir, const char *localpath, const char *
     return rc;
 }
 
-typedef struct { char type; long long size; char name[512]; } ShareEntry;
-
 /* The guest is untrusted: a LIST entry name must be ONE path component.
  * Anything with '/', '.', '..' or control chars would let a hostile
  * guest make `share pull` write outside the destination the user chose
@@ -1533,8 +1678,11 @@ static int share_name_ok(const char *name) {
 }
 
 static int share_list_remote(const char *vmdir, const char *guestpath,
-                             ShareEntry **out, int *count_out) {
-    FILE *f = share_connect(vmdir);
+                             ShareEntry **out, int *count_out, int quiet) {
+    int fd = share_connect_fd(vmdir, quiet);
+    if (fd < 0) return -1;
+    FILE *f = fdopen(fd, "r+");
+    if (!f) { close(fd); return -1; }
     if (!f) return -1;
     fprintf(f, "LIST %s\n", guestpath);
     char line[1024];
@@ -1551,14 +1699,15 @@ static int share_list_remote(const char *vmdir, const char *guestpath,
         char name[512];
         int used = 0;
         if (sscanf(line, "%c %lld %511[^\n]", &ty, &sz, name) < 3) {
-            fprintf(stderr, "nanovm share: malformed LIST entry from guest, refusing pull\n");
+            if (!quiet) fprintf(stderr, "nanovm share: malformed LIST entry from guest, refusing pull\n");
             free(arr); fclose(f); return -1;
         }
         (void)used;
         if ((ty != 'D' && ty != 'F') || sz < 0 || !share_name_ok(name) || n >= 8192) {
-            fprintf(stderr,
-                    "nanovm share: hostile/invalid LIST entry from guest (type=%c size=%lld name='%s'), refusing pull\n",
-                    ty ? ty : '?', sz, name);
+            if (!quiet)
+                fprintf(stderr,
+                        "nanovm share: hostile/invalid LIST entry from guest (type=%c size=%lld name='%s'), refusing pull\n",
+                        ty ? ty : '?', sz, name);
             free(arr); fclose(f); return -1;
         }
         if (n == cap) { cap = cap ? cap * 2 : 32; arr = nv_xrealloc(arr, (size_t)cap * sizeof(*arr)); }
@@ -1630,7 +1779,7 @@ static int share_pull_rec(const char *vmdir, const char *guestpath, const char *
     }
     ShareEntry *entries = NULL;
     int n = 0;
-    if (share_list_remote(vmdir, guestpath, &entries, &n) != 0)
+    if (share_list_remote(vmdir, guestpath, &entries, &n, 0) != 0)
         return share_get_file(vmdir, guestpath, localexact); /* not a dir: treat as file */
     nv_mkdir_p(localexact);
     int rc = 0;
@@ -1692,7 +1841,7 @@ int nv_vm_share_ls(const char *vm, const char *guestdir) {
     }
     ShareEntry *entries = NULL;
     int n = 0;
-    if (share_list_remote(vmdir, guestdir, &entries, &n) != 0) {
+    if (share_list_remote(vmdir, guestdir, &entries, &n, 0) != 0) {
         fprintf(stderr, "nanovm share: cannot list guest path '%s'\n", guestdir);
         return 1;
     }
