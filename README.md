@@ -19,7 +19,7 @@ nanovm run -i --name demo ubuntu-fc     # boots in well under a second
 Verified end-to-end on this machine: Firecracker 1.12.1 + NanoVM booting
 Ubuntu 22.04 (Firecracker CI kernel + ext4 rootfs) to a serial root shell,
 interactive console commands, snapshot → stop → in-place restore → resumed VM,
-clone, and the proxy token-swap + MITM tests in `tests/run_tests.sh` (73 checks).
+clone, and the proxy token-swap + MITM tests in `tests/run_tests.sh` (77 checks).
 
 ## Design
 
@@ -259,7 +259,15 @@ already exported via `/etc/profile.d/nanovm-agent.sh`; the proxy swaps
 it for the real key in `secrets.conf` on the way out — for plain HTTP
 headers *and* inside HTTPS when `mitm=on` (preset apply enables it).
 `--agent` takes a comma list (repeatable flag too) and is recorded in
-`vm.conf`; changing agents later means recreating the VM. The `dev`
+`vm.conf` — **per VM**: each VM gets exactly its own agents' env inside
+its disk (shorthand: `nanovm create --name claudecode claude` uses
+`ubuntu-fc` — or your only image — with `--agent claude-code`). Change a
+stopped VM's agents in place with `nanovm agent set <vm> <agents>`
+(`""` clears; `nanovm agent show <vm>` lists them) instead of recreating
+it. Note the split: guest env/CA are per-VM, but the host allowlist +
+`secrets.conf` are global — apply each agent's host preset you use and
+fill its real key, and restart a VM after editing secrets (its per-VM
+proxy loads config at VM start). The `dev`
 preset is proxy-only (npm/PyPI/Go/crates/distro archives, no tokens).
 Per-agent domains/env vars are listed by `nanovm proxy preset ls`,
 documented in [`presets/agents/README.md`](presets/agents/README.md)
@@ -384,7 +392,7 @@ pre-restore disk is kept as a backup until the load succeeds.
 make            # cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror …
 make install    # PREFIX=~/.local → ~/.local/bin/nanovm (DESTDIR= staging supported)
 make uninstall  # remove those binaries only; data/VMs kept (make purge = + erase all data)
-make test       # tests/run_tests.sh — 73 checks, no KVM/Firecracker needed
+make test       # tests/run_tests.sh — 77 checks, no KVM/Firecracker needed
                 # (needs python3 + curl for the proxy tests)
 ```
 

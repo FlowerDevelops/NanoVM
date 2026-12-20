@@ -400,7 +400,14 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
         free(out);
         if (nv_file_size(bundlepath) > 0) {
             char *cert = NULL;
-            if (nv_read_file(ca_host, &cert, NULL) == 0) {
+            char *bundle = NULL;
+            if (nv_read_file(ca_host, &cert, NULL) == 0 &&
+                nv_read_file(bundlepath, &bundle, NULL) == 0 &&
+                strstr(bundle, cert) != NULL) {
+                /* CA already in the guest bundle (re-running prep):
+                 * don't append a duplicate copy. */
+                have_bundle = 0;
+            } else if (cert) {
                 FILE *bf = fopen(bundlepath, "ab");
                 if (bf) {
                     fputc('\n', bf);
@@ -408,8 +415,9 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
                     fclose(bf);
                     have_bundle = 1;
                 }
-                free(cert);
             }
+            free(cert);
+            free(bundle);
         }
         if (nv_copy_file(ca_host, capath_tmp) != 0) ca_host = NULL;
     }
@@ -419,6 +427,8 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
     strncat(cmds, "mkdir /etc/profile.d\n", sizeof(cmds) - strlen(cmds) - 1);
     {
         char line[1400];
+        /* rm first so re-running prep (agent set) replaces, not fails. */
+        strncat(cmds, "rm /etc/profile.d/nanovm-agent.sh\n", sizeof(cmds) - strlen(cmds) - 1);
         snprintf(line, sizeof(line), "write %s /etc/profile.d/nanovm-agent.sh\n", scriptpath);
         strncat(cmds, line, sizeof(cmds) - strlen(cmds) - 1);
         strncat(cmds, "sif /etc/profile.d/nanovm-agent.sh mode 0100644\n", sizeof(cmds) - strlen(cmds) - 1);
@@ -426,6 +436,8 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
     if (ca_host) {
         char line[1400];
         strncat(cmds, "mkdir /usr/local/share/ca-certificates\n", sizeof(cmds) - strlen(cmds) - 1);
+        strncat(cmds, "rm /usr/local/share/ca-certificates/nanovm-ca.crt\n", sizeof(cmds) - strlen(cmds) - 1);
+        strncat(cmds, "rm /etc/ssl/nanovm-ca.crt\n", sizeof(cmds) - strlen(cmds) - 1);
         snprintf(line, sizeof(line), "write %s /usr/local/share/ca-certificates/nanovm-ca.crt\n", capath_tmp);
         strncat(cmds, line, sizeof(cmds) - strlen(cmds) - 1);
         snprintf(line, sizeof(line), "write %s /etc/ssl/nanovm-ca.crt\n", capath_tmp);
@@ -457,6 +469,56 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
         fprintf(stderr, "nanovm: warning: agent injection failed:\n%s\n", out ? out : "(no output)");
     }
     free(out);
+}
+
+int nv_vm_agent_set(const char *name, const char *agents) {
+    NvConfig c;
+    char vmdir[1024];
+    if (nv_vm_load(name, &c, vmdir, sizeof(vmdir)) != 0) {
+        fprintf(stderr, "nanovm: no such VM '%s'\n", name);
+        return 1;
+    }
+    if (agents && *agents && !nv_agent_list_valid(agents)) {
+        fprintf(stderr, "nanovm: unknown agent preset in '%s' (known: claude-code, codex, opencode, gemini, copilot)\n",
+                agents);
+        return 1;
+    }
+    if (nv_vm_running_pid(name)) {
+        fprintf(stderr, "nanovm: stop '%s' first — agent injection edits its disk (debugfs), which needs the VM off\n", name);
+        return 1;
+    }
+    char rootfs[1024];
+    snprintf(rootfs, sizeof(rootfs), "%s/rootfs.ext4", vmdir);
+    if (!nv_exists(rootfs)) {
+        fprintf(stderr, "nanovm: VM '%s' has no disk (%s) to inject into\n", name, rootfs);
+        return 1;
+    }
+    if (!agents || !*agents) {
+        char *argv[] = { "debugfs", "-w", "-R", "rm /etc/profile.d/nanovm-agent.sh",
+                         rootfs, NULL };
+        char *out = NULL;
+        (void)run_capture(argv, &out);
+        free(out);
+        c.agent[0] = '\0';
+        printf("Cleared agent presets on '%s' (guest env file removed; CA certs left in place, harmless)\n", name);
+    } else {
+        guest_prep_agent(vmdir, rootfs, agents);
+        if (!debugfs_exists(rootfs, "/etc/profile.d/nanovm-agent.sh")) {
+            fprintf(stderr, "nanovm: agent injection did not land in '%s' — agent= left unchanged\n", name);
+            return 1;
+        }
+        snprintf(c.agent, sizeof(c.agent), "%s", agents);
+        printf("VM '%s' agents := %s\n", name, agents);
+    }
+    char *conf = nv_path_join(vmdir, "vm.conf");
+    int rc = nv_config_write_file(conf, &c);
+    free(conf);
+    (void)nv_fsync_dir(vmdir);
+    if (rc != 0) {
+        fprintf(stderr, "nanovm: failed to write vm.conf for '%s'\n", name);
+        return 1;
+    }
+    return 0;
 }
 
 static int spawn_vsock_proxy(const char *vmdir, const NvConfig *c) {

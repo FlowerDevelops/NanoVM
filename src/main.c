@@ -1,4 +1,5 @@
 #define _GNU_SOURCE 1
+#include "agents.h"
 #include "fc.h"
 #include "preset.h"
 #include "proxy.h"
@@ -42,6 +43,8 @@ static void usage(FILE *out) {
 "      [--agent claude-code,codex,...] [--dry-run] [-d|--detach] [-i|--interactive] <image>\n"
 "                                       create + start. Default: detached.\n"
 "                                       -i attaches a writable serial console (Ctrl-C stops).\n"
+"                                       <image> may also be an agent name (claude, codex, ...):\n"
+"                                       shorthand for ubuntu-fc (or your only image) + that --agent.\n"
 "  create [--name NAME] ... <image>     create without starting (prints the name)\n"
 "  start [-i] <vm> | stop <vm> | restart <vm> | kill <vm>\n"
 "  ps [-a|--all]                        list VMs (running only, or all with -a)\n"
@@ -61,6 +64,10 @@ static void usage(FILE *out) {
 "  share pull <vm> <guest-path> <local-or-dir>\n"
 "  share ls <vm> [guest-dir]            on-demand file sharing (vsock VMs only;\n"
 "                                       nothing is shared by default)\n"
+"  agent set <vm> <agents> | agent show <vm>\n"
+"                                       per-VM agent presets (comma list, e.g. claude-code,codex;\n"
+"                                       set needs the VM stopped, rewrites its guest env in place;\n"
+"                                       empty list via agent set <vm> \"\" clears)\n"
 "  snapshot create <vm> <snap>          Firecracker full snapshot (VM must be running)\n"
 "  snapshot ls <vm> | snapshot rm <vm> <snap>   (rm secure-erases the RAM dump)\n"
 "  snapshot restore <vm> <snap>         in-place restore, VM RESUMES (VM must be stopped)\n"
@@ -544,6 +551,7 @@ static int cmd_run_create(int argc, char **argv, int is_create) {
     flag_value(argc, argv, "--tap", opts.tap, sizeof(opts.tap));
     collect_agent_values(argc, argv, opts.agent, sizeof(opts.agent));
     char namebuf[128] = "";
+    char imagebuf[128] = "";
     flag_value(argc, argv, "--name", namebuf, sizeof(namebuf));
 
     const char *image = first_positional(argc, argv, 2);
@@ -583,6 +591,55 @@ static int cmd_run_create(int argc, char **argv, int is_create) {
             if (!ex) break;
         }
     }
+    /* Agent-name shorthand: `nanovm create --name claudecode claude` means
+     * "the ubuntu-fc image (or your only image) with --agent claude-code".
+     * An agent name is a preset, not a bootable image — say so plainly
+     * instead of a bare "no such image" when no candidate image exists. */
+    {
+        const NvAgentPreset *ag = nv_agent_lookup(image);
+        if (ag) {
+            char *idir0 = nv_image_dir(image);
+            char *iconf0 = nv_path_join(idir0, "preset.conf");
+            int have_image = nv_exists(iconf0);
+            free(iconf0); free(idir0);
+            if (!have_image) {
+                char cand[128] = "";
+                char *ufc_dir = nv_image_dir("ubuntu-fc");
+                char *ufc_conf = nv_path_join(ufc_dir, "preset.conf");
+                if (nv_exists(ufc_conf)) snprintf(cand, sizeof(cand), "%s", "ubuntu-fc");
+                free(ufc_conf); free(ufc_dir);
+                if (!*cand) {
+                    char **inames = NULL;
+                    int ni = nv_preset_list_names(&inames);
+                    if (ni == 1) snprintf(cand, sizeof(cand), "%s", inames[0]);
+                    for (int i = 0; i < ni; i++) free(inames[i]);
+                    free(inames);
+                }
+                if (*cand) {
+                    fprintf(stderr,
+                            "nanovm: '%s' is an agent preset, not an image — using image '%s' "
+                            "with --agent %s (name an image explicitly to override).\n",
+                            image, cand, ag->name);
+                    snprintf(imagebuf, sizeof(imagebuf), "%s", cand);
+                    image = imagebuf;
+                    if (!*opts.agent) {
+                        snprintf(opts.agent, sizeof(opts.agent), "%s", ag->name);
+                    } else if (!strstr(opts.agent, ag->name)) {
+                        strncat(opts.agent, ",", sizeof(opts.agent) - strlen(opts.agent) - 1);
+                        strncat(opts.agent, ag->name, sizeof(opts.agent) - strlen(opts.agent) - 1);
+                    }
+                } else {
+                    fprintf(stderr,
+                            "nanovm: '%s' is an agent preset (%s), not an image, and no suitable image was found.\n"
+                            "Import an image first (see `nanovm images`), then:\n"
+                            "  nanovm proxy preset apply %s\n"
+                            "  nanovm run -i --net vsock --agent %s --name %s <image>\n",
+                            image, ag->name, ag->name, ag->name, *namebuf ? namebuf : "myvm");
+                    return 1;
+                }
+            }
+        }
+    }
     if (opts.dry_run) {
         /* Dry run: validate against the image without enabling the VM. */
         char *idir = nv_image_dir(image);
@@ -614,8 +671,9 @@ static int cmd_run_create(int argc, char **argv, int is_create) {
             char rootfs[1024];
             nv_config_resolve(idir2, c.rootfs, rootfs, sizeof(rootfs));
             printf("# NanoVM dry run (nothing created or started)\n");
-            printf("# image=%s name=%s vcpu=%d mem=%dMiB net=%s tap=%s\n",
-                   image, name, c.vcpu, c.memory_mb, c.net, *c.tap ? c.tap : "-");
+            printf("# image=%s name=%s vcpu=%d mem=%dMiB net=%s tap=%s agent=%s\n",
+                   image, name, c.vcpu, c.memory_mb, c.net, *c.tap ? c.tap : "-",
+                   *c.agent ? c.agent : "-");
             printf("# firecracker --api-sock <vm>/fc.sock --id %s\n", name);
             char *b = fc_boot_source_json(&c, idir2);
             char *m = fc_machine_config_json(&c);
@@ -768,7 +826,7 @@ static void print_completion(void) {
 "_nanovm() {\n"
 "  local cur prev\n"
 "  cur=\"${COMP_WORDS[COMP_CWORD]}\"\n"
-"  COMPREPLY=( $(compgen -W \"preset images import pull run create start stop restart kill ps rm wipe erase uninstall clone inspect logs console ssh share snapshot proxy net tui doctor completion --help --version\" -- \"$cur\") )\n"
+"  COMPREPLY=( $(compgen -W \"preset images import pull run create start stop restart kill ps rm wipe erase uninstall clone inspect logs console ssh share agent snapshot proxy net tui doctor completion --help --version\" -- \"$cur\") )\n"
 "}\n"
 "complete -F _nanovm nanovm\n", stdout);
 }
@@ -925,6 +983,32 @@ int main(int argc, char **argv) {
             return nv_vm_share_ls(argv[3], argc > 4 ? argv[4] : "/");
         }
         fprintf(stderr, "nanovm share: unknown subcommand '%s' (push|pull|ls)\n", argv[2]);
+        return 2;
+    }
+    if (arg_is(cmd, "agent")) {
+        if (argc < 4) {
+            fprintf(stderr, "usage: nanovm agent set <vm> <agents> | nanovm agent show <vm>\n");
+            return 2;
+        }
+        if (arg_is(argv[2], "set")) {
+            if (argc < 5) { fprintf(stderr, "usage: nanovm agent set <vm> <agents>\n"); return 2; }
+            if (argc > 5) { fprintf(stderr, "nanovm: agent set: unexpected argument '%s'\n", argv[5]); return 2; }
+            return nv_vm_agent_set(argv[3], argv[4]);
+        }
+        if (arg_is(argv[2], "show") || arg_is(argv[2], "ls")) {
+            if (argc > 4) { fprintf(stderr, "nanovm: agent show: unexpected argument '%s'\n", argv[4]); return 2; }
+            NvConfig c;
+            char vmdir[1024];
+            if (nv_vm_load(argv[3], &c, vmdir, sizeof(vmdir)) != 0) {
+                fprintf(stderr, "nanovm: no such VM '%s'\n", argv[3]);
+                return 1;
+            }
+            printf("%s: %s\n", argv[3], *c.agent ? c.agent : "(no agents)");
+            printf("guest env: /etc/profile.d/nanovm-agent.sh (injected at create / agent set)\n");
+            printf("host side: nanovm proxy preset apply <agent> for each agent, then fill secrets.conf\n");
+            return 0;
+        }
+        fprintf(stderr, "nanovm agent: unknown subcommand '%s' (set|show)\n", argv[2]);
         return 2;
     }
     if (arg_is(cmd, "snapshot") || arg_is(cmd, "snapshots")) return cmd_snapshot(argc, argv);

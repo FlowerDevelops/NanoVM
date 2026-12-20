@@ -49,6 +49,10 @@ int nv_vm_snapshot_restore(const char *vm, const char *snap, const char *as_name
 int nv_vm_snapshot_fork(const char *vm, const char *snap, const char *new_name);
 int nv_vm_snapshot_delete(const char *vm, const char *snap);
 int nv_vm_snapshot_image(const char *vm);
+/* Change a stopped VM's agent presets in place: re-injects the guest
+ * env/CA files into its rootfs and updates vm.conf agent=. Empty list
+ * clears the agents. The host proxy rules/secrets stay global. */
+int nv_vm_agent_set(const char *name, const char *agents);
 
 /* On-demand folder/file sharing with a running vsock-mode guest.
  * Nothing is shared by default; these run only when invoked. */

@@ -69,6 +69,18 @@ OUT=$(run create --name badagent --agent not-an-agent myimg 2>&1); rc=$?
 check "create --agent bogus rejected" "[ $rc -ne 0 ] && [ ! -d '$NANOVM_HOME/vms/badagent' ]"
 OUT=$(run create --name agentvm --agent claude-code,codex myimg 2>&1); rc=$?
 check "create --agent records agents in vm.conf" "[ $rc -eq 0 ] && grep -q '^agent=claude-code,codex' '$NANOVM_HOME/vms/agentvm/vm.conf'"
+run preset init "$TMP/work/ubuntu-fc" --name ubuntu-fc >/dev/null 2>&1
+head -c 1048576 /dev/zero > "$TMP/work/ubuntu-fc/vmlinux"
+head -c 1048576 /dev/zero > "$TMP/work/ubuntu-fc/rootfs.ext4"
+OUT=$(run import "$TMP/work/ubuntu-fc" >/dev/null 2>&1)
+OUT=$(run create --name claudecode claude 2>&1); rc=$?
+check "agent name shorthand picks ubuntu-fc image + agent" "[ $rc -eq 0 ] && grep -q '^image=ubuntu-fc' '$NANOVM_HOME/vms/claudecode/vm.conf' && grep -q '^agent=claude-code' '$NANOVM_HOME/vms/claudecode/vm.conf' && echo \"\$OUT\" | grep -qi 'agent preset, not an image'"
+OUT=$(run agent show agentvm 2>&1); rc=$?
+check "agent show prints per-VM agents" "[ $rc -eq 0 ] && echo \"\$OUT\" | grep -q 'claude-code,codex'"
+OUT=$(run agent set agentvm bogus-agent 2>&1); rc=$?
+check "agent set bogus preset rejected" "[ $rc -ne 0 ]"
+OUT=$(run agent set nosuchvm claude-code 2>&1); rc=$?
+check "agent set missing VM rejected" "[ $rc -ne 0 ] && echo \"\$OUT\" | grep -qi 'no such VM'"
 OUT=$(run run myimg apt-get-update 2>&1); rc=$?
 check "run with trailing guest command rejected loudly (no exec yet)" "[ $rc -ne 0 ] && echo \"\$OUT\" | grep -qi 'unexpected argument'"
 OUT=$(run cp test1 whatever 2>&1); rc=$?

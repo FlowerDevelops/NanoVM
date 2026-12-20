@@ -46,6 +46,14 @@ nanovm run -i --net vsock --agent claude-code,codex ubuntu-fc
 #    just run your agent as usual.
 ```
 
+Agents are **per VM**: different VMs can carry different agents
+(`--agent` is baked into that VM's disk + `vm.conf` at create time;
+`nanovm create --name claudecode claude` is shorthand for the
+`ubuntu-fc` image with `--agent claude-code`). Change a stopped VM's
+agents later with `nanovm agent set <vm> <agents>` (`""` clears;
+`nanovm agent show <vm>` lists them). The host allowlist/`secrets.conf`
+remain global, shared by all VMs — apply each preset you use.
+
 `nanovm proxy preset ls` lists everything. Presets can be combined
 (`--agent claude-code,codex,opencode`); applying several host presets
 merges their rules without duplicates. `dev` is a proxy-only preset
