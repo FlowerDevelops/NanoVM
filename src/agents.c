@@ -10,6 +10,7 @@ static const char *const claude_domains[] = {
     "api.anthropic.com",
     "console.anthropic.com",
     "claude.ai",
+    "downloads.claude.ai",
     "statsig.anthropic.com",
     NULL
 };
@@ -24,6 +25,7 @@ static const char *const codex_domains[] = {
     "chatgpt.com",
     "auth.openai.com",
     "platform.openai.com",
+    "releases.openai.com",
     NULL
 };
 static const NvAgentEnv openai_envs[] = {
@@ -43,6 +45,8 @@ static const char *const opencode_domains[] = {
     "models.dev",
     "github.com",
     "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "opencode.ai",
     NULL
 };
 static const NvAgentEnv opencode_envs[] = {
@@ -64,6 +68,8 @@ static const char *const gemini_domains[] = {
     "www.googleapis.com",
     "storage.googleapis.com",
     "cloudcode-pa.googleapis.com",
+    "nodejs.org",
+    "registry.npmjs.org",
     NULL
 };
 static const NvAgentEnv gemini_envs[] = {
@@ -77,6 +83,8 @@ static const char *const copilot_domains[] = {
     "copilot-proxy.githubusercontent.com",
     "github.com",
     "api.github.com",
+    "nodejs.org",
+    "registry.npmjs.org",
     NULL
 };
 static const NvAgentEnv copilot_envs[] = {
@@ -88,19 +96,27 @@ static const NvAgentEnv copilot_envs[] = {
 static const NvAgentPreset agents[] = {
     { "claude-code", "Claude Code (Anthropic)",
       "Anthropic API used by Claude Code / Claude API clients",
-      claude_domains, claude_envs },
+      claude_domains, claude_envs, "claude",
+      "curl -fsSL https://claude.ai/install.sh | bash\n"
+      "[ -x \"$HOME/.local/bin/claude\" ] && ln -sf \"$HOME/.local/bin/claude\" /usr/local/bin/claude\ntrue" },
     { "codex", "Codex (OpenAI)",
       "OpenAI API + ChatGPT backend used by Muse",
-      codex_domains, openai_envs },
+      codex_domains, openai_envs, "codex",
+      "curl -fsSL https://chatgpt.com/codex/install.sh | bash\n"
+      "[ -x \"$HOME/.local/bin/codex\" ] && ln -sf \"$HOME/.local/bin/codex\" /usr/local/bin/codex\ntrue" },
     { "opencode", "OpenCode (multi-provider)",
       "OpenCode with Anthropic/OpenAI/Google/xAI/Groq/DeepSeek/Mistral/OpenRouter keys",
-      opencode_domains, opencode_envs },
+      opencode_domains, opencode_envs, "opencode",
+      "curl -fsSL https://opencode.ai/install | bash\n"
+      "[ -x \"$HOME/.local/bin/opencode\" ] && ln -sf \"$HOME/.local/bin/opencode\" /usr/local/bin/opencode\ntrue" },
     { "gemini", "Gemini CLI (Google)",
       "Google AI Studio / Gemini API used by gemini-cli",
-      gemini_domains, gemini_envs },
+      gemini_domains, gemini_envs, "gemini",
+      "ensure_node && npm install -g @google/gemini-cli" },
     { "copilot", "GitHub Copilot",
       "GitHub Copilot proxy endpoints",
-      copilot_domains, copilot_envs },
+      copilot_domains, copilot_envs, "copilot",
+      "ensure_node && npm install -g @github/copilot-cli" },
 };
 static const int n_agents = (int)(sizeof(agents) / sizeof(agents[0]));
 
@@ -123,6 +139,7 @@ static const char *const dev_domains[] = {
     "deb.debian.org",
     "archive.ubuntu.com",
     "security.ubuntu.com",
+    "nodejs.org",
     "*.ubuntu.com",
     "*.debian.org",
     NULL
@@ -207,6 +224,45 @@ char *nv_agent_profile_script(const char *agent_list, const char *ca_path) {
                 "export CURL_CA_BUNDLE=%s\n",
                 ca_path, ca_path, ca_path, ca_path);
     }
+    fclose(ms);
+    return out ? out : nv_xstrdup("");
+}
+
+char *nv_agent_install_script(const char *agent_list) {
+    char *out = NULL;
+    size_t olen = 0;
+    FILE *ms = open_memstream(&out, &olen);
+    if (!ms) return nv_xstrdup("");
+    fputs("#!/bin/sh\n"
+          "# NanoVM agent auto-installer — generated at VM create / agent set.\n"
+          "# Runs inside the guest at first boot (nanovm-agent-install.service):\n"
+          "# installs each selected agent CLI via its official installer.\n"
+          "# Idempotent: agents already present are skipped. Logs: journalctl\n"
+          "# -u nanovm-agent-install. Retry manually: systemctl start nanovm-agent-install\n"
+          "set -u\n\n"
+          "ensure_node() {\n"
+          "  if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then return 0; fi\n"
+          "  ver=v22.14.0; arch=$(uname -m)\n"
+          "  case \"$arch\" in x86_64) arch=x64;; aarch64) arch=arm64;; *) echo \"nanovm-agents: unsupported arch $arch for Node.js\" >&2; return 1;; esac\n"
+          "  echo \"nanovm-agents: installing Node.js $ver ...\"\n"
+          "  curl -fsSL \"https://nodejs.org/dist/$ver/node-$ver-linux-$arch.tar.gz\" -o /tmp/nanovm-node.tar.gz || return 1\n"
+          "  mkdir -p /usr/local/lib/node && tar -xzf /tmp/nanovm-node.tar.gz -C /usr/local/lib/node --strip-components=1 || return 1\n"
+          "  for b in node npm npx corepack; do ln -sf \"/usr/local/lib/node/bin/$b\" \"/usr/local/bin/$b\"; done\n"
+          "}\n\n", ms);
+    char *copy = nv_xstrdup(agent_list ? agent_list : "");
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        tok = nv_trim(tok);
+        const NvAgentPreset *a = nv_agent_lookup(tok);
+        if (!a || !a->cli || !a->install) continue;
+        fprintf(ms, "# %s (command: %s)\n", a->label, a->cli);
+        fprintf(ms, "if ! command -v %s >/dev/null 2>&1; then\n", a->cli);
+        fprintf(ms, "  echo \"nanovm-agents: installing %s (%s) ...\"\n", a->cli, a->label);
+        fprintf(ms, "  ( %s\n  ) || echo \"nanovm-agents: %s install FAILED (see journal above; retry: systemctl start nanovm-agent-install)\"\n",
+                a->install, a->cli);
+        fprintf(ms, "fi\n\n");
+    }
+    free(copy);
     fclose(ms);
     return out ? out : nv_xstrdup("");
 }

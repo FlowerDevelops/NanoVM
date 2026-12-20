@@ -126,7 +126,7 @@ check "pull explains API-not-wired-yet" "echo \"\$OUT\" | grep -qi 'not wired ye
 
 echo "== proxy presets: one-command agent allowlists + secret placeholders =="
 OUT=$(run proxy preset ls 2>&1)
-check "proxy preset ls lists agents + dev" "echo \"\$OUT\" | grep -q claude-code && echo \"\$OUT\" | grep -q opencode && echo \"\$OUT\" | grep -q '^dev'"
+check "proxy preset ls lists agents + dev" "echo \"\$OUT\" | grep -q claude-code && echo \"\$OUT\" | grep -q opencode && echo \"\$OUT\" | grep -q '^dev' && echo \"\$OUT\" | grep -q 'downloads.claude.ai' && echo \"\$OUT\" | grep -q 'opencode.ai'"
 OUT=$(run proxy preset apply claude-code 2>&1); rc=$?
 check "preset apply claude-code creates proxy.conf + secrets.conf" "[ $rc -eq 0 ] && grep -q '^allow=api.anthropic.com' '$NANOVM_CONFIG/proxy.conf' && grep -q 'sub=nv-fake-anthropic-key=' '$NANOVM_CONFIG/secrets.conf'"
 SECMODE=$(stat -c %a "$NANOVM_CONFIG/secrets.conf" 2>/dev/null)

@@ -378,16 +378,66 @@ static void guest_prep_vsock(const char *vmdir, const char *rootfs_path, int pro
  * (+ MITM CA trust vars when an MITM CA is available), the CA cert
  * itself, and the CA appended to the system bundle when present.
  * Best-effort: warns only, like guest_prep_vsock. */
-static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const char *agent_list) {
+static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const char *agent_list,
+                             const char *net, int proxy_port, const char *host_ip) {
     const char *ca_host = nv_proxy_ensure_ca(); /* NULL without OpenSSL build */
     const char *ca_guest = ca_host ? "/etc/ssl/nanovm-ca.crt" : NULL;
     char *script = nv_agent_profile_script(agent_list, ca_guest);
+    char *install_script = nv_agent_install_script(agent_list);
+    /* systemd unit that runs the installer at first boot. The guest
+     * reaches the proxy via the vsock bridge (loopback) or tap host IP;
+     * give the service the same proxy env the profile script exports. */
+    char proxy_url[160] = "";
+    if (net && strcmp(net, "vsock") == 0) {
+        snprintf(proxy_url, sizeof(proxy_url), "http://127.0.0.1:%d", proxy_port);
+    } else if (net && (strcmp(net, "tap") == 0 || strcmp(net, "proxy") == 0) &&
+               host_ip && *host_ip) {
+        char hip[64];
+        snprintf(hip, sizeof(hip), "%s", host_ip);
+        char *slash = strchr(hip, '/');
+        if (slash) *slash = '\0';
+        snprintf(proxy_url, sizeof(proxy_url), "http://%s:%d", hip, proxy_port);
+    }
+    char *unit = NULL;
+    size_t ulen = 0;
+    FILE *ums = open_memstream(&unit, &ulen);
+    if (ums) {
+        int is_vsock = net && strcmp(net, "vsock") == 0;
+        fprintf(ums,
+                "[Unit]\n"
+                "Description=NanoVM agent CLI auto-installer (first boot)\n"
+                "After=network.target%s\n"
+                "%s"
+                "[Service]\n"
+                "Type=oneshot\n"
+                "RemainAfterExit=yes\n"
+                "TimeoutStartSec=900\n",
+                is_vsock ? " nanovm-bridge.service" : "",
+                is_vsock ? "Wants=nanovm-bridge.service\n" : "");
+        if (*proxy_url)
+            fprintf(ums,
+                    "Environment=http_proxy=%s\n"
+                    "Environment=https_proxy=%s\n"
+                    "Environment=HTTP_PROXY=%s\n"
+                    "Environment=HTTPS_PROXY=%s\n",
+                    proxy_url, proxy_url, proxy_url, proxy_url);
+        fprintf(ums,
+                "ExecStart=/bin/sh /usr/local/lib/nanovm/install-agents.sh\n"
+                "[Install]\n"
+                "WantedBy=multi-user.target\n");
+        fclose(ums);
+    }
     char scriptpath[1024], capath_tmp[1024], bundlepath[1024], cmdpath[1024];
+    char installpath[1024], unitpath[1024];
     snprintf(scriptpath, sizeof(scriptpath), "%s/.agent-profile", vmdir);
     snprintf(capath_tmp, sizeof(capath_tmp), "%s/.agent-ca", vmdir);
     snprintf(bundlepath, sizeof(bundlepath), "%s/.agent-bundle", vmdir);
     snprintf(cmdpath, sizeof(cmdpath), "%s/.debugfs-agent-cmds", vmdir);
+    snprintf(installpath, sizeof(installpath), "%s/.agent-install", vmdir);
+    snprintf(unitpath, sizeof(unitpath), "%s/.agent-unit", vmdir);
     nv_write_file(scriptpath, script);
+    nv_write_file(installpath, install_script);
+    nv_write_file(unitpath, unit ? unit : "");
     /* Append the MITM CA to a copy of the guest system bundle, if the
      * image has one (Go/system-pool tools read it directly). */
     int have_bundle = 0;
@@ -433,6 +483,20 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
         strncat(cmds, line, sizeof(cmds) - strlen(cmds) - 1);
         strncat(cmds, "sif /etc/profile.d/nanovm-agent.sh mode 0100644\n", sizeof(cmds) - strlen(cmds) - 1);
     }
+    {
+        char line[1400];
+        strncat(cmds, "mkdir /usr/local/lib/nanovm\n", sizeof(cmds) - strlen(cmds) - 1);
+        strncat(cmds, "rm /usr/local/lib/nanovm/install-agents.sh\n", sizeof(cmds) - strlen(cmds) - 1);
+        snprintf(line, sizeof(line), "write %s /usr/local/lib/nanovm/install-agents.sh\n", installpath);
+        strncat(cmds, line, sizeof(cmds) - strlen(cmds) - 1);
+        strncat(cmds, "sif /usr/local/lib/nanovm/install-agents.sh mode 0100755\n", sizeof(cmds) - strlen(cmds) - 1);
+        strncat(cmds, "rm /etc/systemd/system/nanovm-agent-install.service\n", sizeof(cmds) - strlen(cmds) - 1);
+        snprintf(line, sizeof(line), "write %s /etc/systemd/system/nanovm-agent-install.service\n", unitpath);
+        strncat(cmds, line, sizeof(cmds) - strlen(cmds) - 1);
+        strncat(cmds, "sif /etc/systemd/system/nanovm-agent-install.service mode 0100644\n", sizeof(cmds) - strlen(cmds) - 1);
+        strncat(cmds, "rm /etc/systemd/system/multi-user.target.wants/nanovm-agent-install.service\n", sizeof(cmds) - strlen(cmds) - 1);
+        strncat(cmds, "symlink /etc/systemd/system/multi-user.target.wants/nanovm-agent-install.service /etc/systemd/system/nanovm-agent-install.service\n", sizeof(cmds) - strlen(cmds) - 1);
+    }
     if (ca_host) {
         char line[1400];
         strncat(cmds, "mkdir /usr/local/share/ca-certificates\n", sizeof(cmds) - strlen(cmds) - 1);
@@ -454,11 +518,17 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
     char *argv[] = { "debugfs", "-w", "-f", cmdpath, (char *)rootfs_path, NULL };
     int rc = run_capture(argv, &out);
     unlink(scriptpath); unlink(capath_tmp); unlink(bundlepath); unlink(cmdpath);
+    unlink(installpath); unlink(unitpath);
     free(script);
-    int ok = rc == 0 && debugfs_exists(rootfs_path, "/etc/profile.d/nanovm-agent.sh");
+    free(install_script);
+    free(unit);
+    int ok = rc == 0 && debugfs_exists(rootfs_path, "/etc/profile.d/nanovm-agent.sh") &&
+             debugfs_exists(rootfs_path, "/usr/local/lib/nanovm/install-agents.sh");
     if (ok) {
         printf("nanovm: agent preset(s) injected (%s): fake-token env in /etc/profile.d/nanovm-agent.sh\n",
                agent_list);
+        printf("nanovm: agent CLIs auto-install on first boot (systemd nanovm-agent-install; "
+               "logs: journalctl -u nanovm-agent-install) — needs guest network (vsock/tap)\n");
         if (ca_host)
             printf("nanovm: MITM CA injected into the guest (host proxy will swap tokens on HTTPS to allowlisted APIs)\n");
         else
@@ -494,15 +564,22 @@ int nv_vm_agent_set(const char *name, const char *agents) {
         return 1;
     }
     if (!agents || !*agents) {
-        char *argv[] = { "debugfs", "-w", "-R", "rm /etc/profile.d/nanovm-agent.sh",
-                         rootfs, NULL };
+        char cmdpath[1024];
+        snprintf(cmdpath, sizeof(cmdpath), "%s/.debugfs-clear-cmds", vmdir);
+        nv_write_file(cmdpath,
+                      "rm /etc/profile.d/nanovm-agent.sh\n"
+                      "rm /usr/local/lib/nanovm/install-agents.sh\n"
+                      "rm /etc/systemd/system/nanovm-agent-install.service\n"
+                      "rm /etc/systemd/system/multi-user.target.wants/nanovm-agent-install.service\n");
+        char *argv[] = { "debugfs", "-w", "-f", cmdpath, rootfs, NULL };
         char *out = NULL;
         (void)run_capture(argv, &out);
         free(out);
+        unlink(cmdpath);
         c.agent[0] = '\0';
-        printf("Cleared agent presets on '%s' (guest env file removed; CA certs left in place, harmless)\n", name);
+        printf("Cleared agent presets on '%s' (guest env + auto-installer removed; CA certs left in place, harmless)\n", name);
     } else {
-        guest_prep_agent(vmdir, rootfs, agents);
+        guest_prep_agent(vmdir, rootfs, agents, c.net, c.proxy_port, c.host_ip);
         if (!debugfs_exists(rootfs, "/etc/profile.d/nanovm-agent.sh")) {
             fprintf(stderr, "nanovm: agent injection did not land in '%s' — agent= left unchanged\n", name);
             return 1;
@@ -637,7 +714,7 @@ int nv_vm_create(const char *name, const char *image, const NvRunOpts *opts) {
     if (strcmp(c.net, "vsock") == 0)
         guest_prep_vsock(vmdir, dstroot, c.proxy_port);
     if (*c.agent)
-        guest_prep_agent(vmdir, dstroot, c.agent);
+        guest_prep_agent(vmdir, dstroot, c.agent, c.net, c.proxy_port, c.host_ip);
     /* Rewrite paths to this VM's own copies where applicable. */
     snprintf(c.name, sizeof(c.name), "%s", name);
     snprintf(c.image, sizeof(c.image), "%s", image);

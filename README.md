@@ -258,6 +258,9 @@ Inside the guest, `ANTHROPIC_API_KEY=nv-fake-anthropic-key` (etc.) is
 already exported via `/etc/profile.d/nanovm-agent.sh`; the proxy swaps
 it for the real key in `secrets.conf` on the way out — for plain HTTP
 headers *and* inside HTTPS when `mitm=on` (preset apply enables it).
+The agent CLIs themselves **auto-install inside the guest on first boot**
+via their official installers (systemd `nanovm-agent-install`; needs
+`--net vsock`/tap networking; logs: `journalctl -u nanovm-agent-install`).
 `--agent` takes a comma list (repeatable flag too) and is recorded in
 `vm.conf` — **per VM**: each VM gets exactly its own agents' env inside
 its disk (shorthand: `nanovm create --name claudecode claude` uses

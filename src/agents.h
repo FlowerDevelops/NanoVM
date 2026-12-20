@@ -20,6 +20,8 @@ typedef struct {
     const char *description;
     const char *const *domains; /* NULL-terminated allowlist */
     const NvAgentEnv *envs;     /* NULL-terminated by env==NULL */
+    const char *cli;            /* guest command name, e.g. "claude" */
+    const char *install;        /* shell snippet (guest, as root) that installs the CLI */
 } NvAgentPreset;
 
 /* A proxy-only preset (common dev sites, no tokens). */
@@ -43,5 +45,10 @@ int nv_agent_list_valid(const char *list);
  * guest profile.d script body (malloc'd). If ca_path is non-NULL, also
  * exports the trust vars pointing at it (MITM CA). */
 char *nv_agent_profile_script(const char *agent_list, const char *ca_path);
+
+/* First-boot installer script for a comma-separated agent list
+ * (malloc'd): installs each selected CLI inside the guest via its
+ * official installer, skipping ones already present. */
+char *nv_agent_install_script(const char *agent_list);
 
 #endif

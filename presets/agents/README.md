@@ -54,6 +54,15 @@ agents later with `nanovm agent set <vm> <agents>` (`""` clears;
 `nanovm agent show <vm>` lists them). The host allowlist/`secrets.conf`
 remain global, shared by all VMs — apply each preset you use.
 
+**Auto-install:** the preset also arranges for the agent CLI itself to
+install inside the guest on first boot (official installers, via the
+proxy; systemd unit `nanovm-agent-install`, logs with
+`journalctl -u nanovm-agent-install`). Claude Code/Codex/OpenCode
+install as standalone binaries; Gemini/Copilot bootstrap Node.js and
+install via npm. Needs guest networking (`--net vsock` or tap) — with
+`net=none` the env is injected but nothing can download. Already-present
+CLIs are skipped on later boots.
+
 `nanovm proxy preset ls` lists everything. Presets can be combined
 (`--agent claude-code,codex,opencode`); applying several host presets
 merges their rules without duplicates. `dev` is a proxy-only preset
