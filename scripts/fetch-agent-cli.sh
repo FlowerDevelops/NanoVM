@@ -16,8 +16,12 @@ AGENT=${1:?usage: fetch-agent-cli.sh <agent> <cache-dir> [arch]}
 DEST=${2:?usage: fetch-agent-cli.sh <agent> <cache-dir> [arch]}
 WANT_ARCH=${3:-}
 
+PIN=""
 case "$AGENT" in
-  claude-code) CLI=claude;   URL=https://claude.ai/install.sh ;;
+  # >=2.1.246 (Bun 1.4.1+) segfaults at startup on older glibc (<=2.35,
+  # e.g. Ubuntu 22.04 guests); 2.1.245 is the last known-good there.
+  # Override with NANOVM_CLAUDE_VERSION=latest (or a specific version).
+  claude-code) CLI=claude;   URL=https://claude.ai/install.sh; PIN=${NANOVM_CLAUDE_VERSION:-2.1.245} ;;
   codex)       CLI=codex;    URL=https://chatgpt.com/codex/install.sh ;;
   opencode)    CLI=opencode; URL=https://opencode.ai/install ;;
   *) echo "error: '$AGENT' is not a host-fetchable agent (gemini/copilot install inside the guest via npm)" >&2; exit 2 ;;
@@ -31,8 +35,11 @@ fi
 mkdir -p "$DEST"
 BIN="$DEST/$CLI"
 if [ -x "$BIN" ] && [ -z "${NANOVM_AGENT_CACHE_BYPASS:-}" ]; then
-  echo "cached: $BIN"
-  exit 0
+  if [ -z "$PIN" ] || [ "$(cat "$DEST/.version" 2>/dev/null)" = "$PIN" ]; then
+    echo "cached: $BIN"
+    exit 0
+  fi
+  echo ">> cached $CLI is a different version than pinned $PIN; refetching"
 fi
 
 command -v curl >/dev/null 2>&1 || { echo "error: need curl on the host to fetch $CLI" >&2; exit 1; }
@@ -47,7 +54,11 @@ mkdir -p "$HOME/.local/bin"
 echo ">> fetching $CLI installer from $URL"
 curl -fsSL --retry 3 --retry-delay 5 -o "$WORK/install.sh" "$URL"
 echo ">> running installer into staging HOME=$HOME"
-PATH="$HOME/.local/bin:$PATH" bash "$WORK/install.sh"
+if [ -n "$PIN" ]; then
+  PATH="$HOME/.local/bin:$PATH" bash "$WORK/install.sh" "$PIN"
+else
+  PATH="$HOME/.local/bin:$PATH" bash "$WORK/install.sh"
+fi
 
 SRC="$HOME/.local/bin/$CLI"
 if [ -L "$SRC" ]; then
@@ -65,5 +76,6 @@ fi
 cp "$SRC" "$BIN.tmp"
 chmod +x "$BIN.tmp"
 mv "$BIN.tmp" "$BIN"
+if [ -n "$PIN" ]; then printf '%s\n' "$PIN" > "$DEST/.version"; fi
 echo ">> fetched: $BIN ($(du -h "$BIN" | cut -f1))"
 "$BIN" --version >/dev/null 2>&1 || true

@@ -97,8 +97,13 @@ static const NvAgentPreset agents[] = {
     { "claude-code", "Claude Code (Anthropic)",
       "Anthropic API used by Claude Code / Claude API clients",
       claude_domains, claude_envs, "claude",
-      "curl -fsSL https://claude.ai/install.sh -o /tmp/nanovm-claude-install.sh && bash /tmp/nanovm-claude-install.sh\n"
-      "[ -x \"$HOME/.local/bin/claude\" ] && ln -sf \"$HOME/.local/bin/claude\" /usr/local/bin/claude",
+      /* Direct pinned-binary download (NOT the vendor installer): >=2.1.246
+       * (Bun 1.4.1+) segfaults at startup on older glibc (2.35 in the guest);
+       * 2.1.245 is the last known-good. Host fetch honours
+       * NANOVM_CLAUDE_VERSION; guest fallback downloads the same pin.
+       * The --version smoke test makes a bad binary fail the install. */
+      "arch=$(uname -m); case \"$arch\" in x86_64) plat=linux-x64;; aarch64) plat=linux-arm64;; *) echo \"unsupported arch $arch\" >&2; exit 1;; esac\n"
+      "curl -fsSL https://downloads.claude.ai/claude-code-releases/2.1.245/$plat/claude -o /usr/local/bin/claude && chmod +x /usr/local/bin/claude && /usr/local/bin/claude --version >/dev/null",
       "https://claude.ai/install.sh" },
     { "codex", "Codex (OpenAI)",
       "OpenAI API + ChatGPT backend used by Muse",
