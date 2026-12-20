@@ -854,7 +854,9 @@ static int wait_for_agent_clis(const char *vmdir, const char *agent_list, int pt
     printf("\nnanovm: waiting for agent CLI(s) to install in the guest (%s)...\n", agent_list);
     fflush(stdout);
     time_t start = time(NULL);
-    long last_check = -2, last_progress = -15;
+    long last_check = -2, last_progress = -1;
+    char missing[256] = "";
+    int have_missing = 0;
     int result = -1; /* -1 timeout, 0 interrupted, 1 installed */
     int done = 0;
     while (!g_wait_stop && !done) {
@@ -877,34 +879,40 @@ static int wait_for_agent_clis(const char *vmdir, const char *agent_list, int pt
         } else {
             usleep(200000);
         }
+        /* Repaint the progress line once per second (the guest itself is
+         * only polled every 2s; the tick uses the last known missing set
+         * so the counter never jumps in 15s clumps). */
+        if (elapsed != last_progress) {
+            printf("\rnanovm: still installing (%s) — %lds elapsed   ",
+                   have_missing ? missing : "starting…", elapsed);
+            fflush(stdout);
+            last_progress = elapsed;
+        }
         if (elapsed - last_check < 2) continue;
         last_check = elapsed;
         ShareEntry *entries = NULL;
         int nent = 0;
         if (share_list_remote(vmdir, "/usr/local/bin", &entries, &nent, 1) != 0)
             continue; /* share agent not up yet */
-        char missing[256] = "";
+        char missing_now[256] = "";
         int nmissing = 0;
         for (int i = 0; i < nexp; i++) {
             int found = 0;
             for (int j = 0; j < nent; j++)
                 if (!strcmp(entries[j].name, expected[i])) found = 1;
             if (!found) {
-                if (nmissing) strncat(missing, ", ", sizeof(missing) - strlen(missing) - 1);
-                strncat(missing, expected[i], sizeof(missing) - strlen(missing) - 1);
+                if (nmissing) strncat(missing_now, ", ", sizeof(missing_now) - strlen(missing_now) - 1);
+                strncat(missing_now, expected[i], sizeof(missing_now) - strlen(missing_now) - 1);
                 nmissing++;
             }
         }
         free(entries);
+        snprintf(missing, sizeof(missing), "%s", missing_now);
+        have_missing = 1;
         if (nmissing == 0) {
             result = 1;
             done = 1;
             break;
-        }
-        if (elapsed - last_progress >= 15) {
-            printf("\rnanovm: still installing (%s) — %lds elapsed   ", missing, elapsed);
-            fflush(stdout);
-            last_progress = elapsed;
         }
     }
     if (g_wait_stop) result = 0;
