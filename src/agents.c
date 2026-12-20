@@ -239,7 +239,9 @@ char *nv_agent_install_script(const char *agent_list) {
           "# installs each selected agent CLI via its official installer.\n"
           "# Idempotent: agents already present are skipped. Logs: journalctl\n"
           "# -u nanovm-agent-install. Retry manually: systemctl start nanovm-agent-install\n"
-          "set -u\n\n"
+          "set -u\n"
+          "FAIL=0\n"
+          "mkdir -p /run/nanovm && rm -f /run/nanovm/agent-install.failed\n\n"
           "ensure_node() {\n"
           "  if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then return 0; fi\n"
           "  ver=v22.14.0; arch=$(uname -m)\n"
@@ -258,11 +260,17 @@ char *nv_agent_install_script(const char *agent_list) {
         fprintf(ms, "# %s (command: %s)\n", a->label, a->cli);
         fprintf(ms, "if ! command -v %s >/dev/null 2>&1; then\n", a->cli);
         fprintf(ms, "  echo \"nanovm-agents: installing %s (%s) ...\"\n", a->cli, a->label);
-        fprintf(ms, "  ( %s\n  ) || echo \"nanovm-agents: %s install FAILED (see journal above; retry: systemctl start nanovm-agent-install)\"\n",
+        fprintf(ms, "  ( %s\n  ) || { echo \"nanovm-agents: %s install FAILED (see journal above)\"; FAIL=1; }\n",
                 a->install, a->cli);
         fprintf(ms, "fi\n\n");
     }
     free(copy);
+    fputs("if [ \"$FAIL\" = 1 ]; then\n"
+          "  mkdir -p /run/nanovm\n"
+          "  : > /run/nanovm/agent-install.failed\n"
+          "  echo \"nanovm-agents: one or more agent installs FAILED\"\n"
+          "  exit 1\n"
+          "fi\n", ms);
     fclose(ms);
     return out ? out : nv_xstrdup("");
 }

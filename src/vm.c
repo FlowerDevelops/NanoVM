@@ -814,7 +814,7 @@ static void print_dry_run(const NvConfig *c, const char *vmdir) {
 /* Wait until the guest's agent CLIs actually appear in /usr/local/bin
  * (polling the share agent every 2s), draining the serial console to
  * the terminal meanwhile. Returns 1 = installed, 0 = interrupted by
- * the user, -1 = timed out (15 min). */
+ * the user, -1 = timed out (15 min), -2 = installer reported failure. */
 static volatile sig_atomic_t g_wait_stop = 0;
 static void wait_sigint_handler(int sig) { (void)sig; g_wait_stop = 1; }
 
@@ -909,6 +909,21 @@ static int wait_for_agent_clis(const char *vmdir, const char *agent_list, int pt
         free(entries);
         snprintf(missing, sizeof(missing), "%s", missing_now);
         have_missing = 1;
+        /* Fail fast: if the installer service already failed (marker
+         * file), the CLIs will never appear — don't wait out the 15m. */
+        {
+            ShareEntry *fentries = NULL;
+            int nfent = 0;
+            if (share_list_remote(vmdir, "/run/nanovm", &fentries, &nfent, 1) == 0) {
+                for (int j = 0; j < nfent; j++)
+                    if (!strcmp(fentries[j].name, "agent-install.failed")) {
+                        result = -2;
+                        done = 1;
+                    }
+                free(fentries);
+                if (done) break;
+            }
+        }
         if (nmissing == 0) {
             result = 1;
             done = 1;
@@ -921,6 +936,12 @@ static int wait_for_agent_clis(const char *vmdir, const char *agent_list, int pt
     if (have_term) tcsetattr(STDIN_FILENO, TCSANOW, &orig);
     if (result == 1)
         printf("\nnanovm: agent CLI(s) installed.\n");
+    else if (result == -2)
+        fprintf(stderr,
+                "\nnanovm: agent auto-install FAILED inside the guest.\n"
+                "Common cause: a download domain is not allowlisted yet, or no guest network.\n"
+                "Fix on the host (e.g. nanovm proxy preset apply <agent>), restart the VM "
+                "(installer reruns on boot), and check: journalctl -u nanovm-agent-install -e\n");
     else if (result == 0)
         printf("\nnanovm: interrupted while waiting for agent CLIs (they keep installing in the guest)\n");
     else
