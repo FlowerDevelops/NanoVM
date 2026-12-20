@@ -622,12 +622,14 @@ static X509 *make_cert(EVP_PKEY *subj_pub, const char *cn, int is_ca,
     X509_gmtime_adj(X509_getm_notBefore(x), -86400);
     X509_gmtime_adj(X509_getm_notAfter(x), days * 86400L);
     if (X509_set_pubkey(x, subj_pub) != 1) { X509_free(x); return NULL; }
-    X509_NAME *subj = X509_get_subject_name(x);
+    /* OpenSSL 4 returns const X509_NAME*; x is ours (non-const), so the
+     * cast is safe and compiles on both 3.x and 4.x. */
+    X509_NAME *subj = (X509_NAME *)X509_get_subject_name(x);
     if (X509_NAME_add_entry_by_txt(subj, "CN", MBSTRING_ASC,
                                    (const unsigned char *)cnbuf, -1, -1, 0) != 1) {
         X509_free(x); return NULL;
     }
-    X509_set_issuer_name(x, issuer_cert ? X509_get_subject_name(issuer_cert) : subj);
+    X509_set_issuer_name(x, issuer_cert ? (X509_NAME *)X509_get_subject_name(issuer_cert) : subj);
     X509 *ctx_cert = issuer_cert ? issuer_cert : x;
     if (x509_add_ext(x, ctx_cert, NID_basic_constraints,
                      is_ca ? "critical,CA:true" : "critical,CA:false") != 0 ||
@@ -885,7 +887,19 @@ static void handle_mitm_inner(int cfd, SSL *cssl, const char *tgt_host, int tgt_
     {
         char clean[512];
         sanitize_host(tgt_host, clean, sizeof(clean));
-        (void)SSL_set1_host(ussl, clean);
+        /* SSL_set1_host is deprecated since OpenSSL 4.0; the verify-param
+         * API is the supported replacement on both 3.x and 4.x. */
+        {
+            X509_VERIFY_PARAM *vparam = SSL_get0_param(ussl);
+            struct in_addr pa4;
+            struct in6_addr pa6;
+            if (vparam) {
+                if (inet_pton(AF_INET, clean, &pa4) == 1 || inet_pton(AF_INET6, clean, &pa6) == 1)
+                    (void)X509_VERIFY_PARAM_set1_ip_asc(vparam, clean);
+                else
+                    (void)X509_VERIFY_PARAM_set1_host(vparam, clean, 0);
+            }
+        }
         if (!host_is_ip_literal(clean)) (void)SSL_set_tlsext_host_name(ussl, clean);
     }
     {
