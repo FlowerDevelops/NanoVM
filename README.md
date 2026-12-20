@@ -19,7 +19,7 @@ nanovm run -i --name demo ubuntu-fc     # boots in well under a second
 Verified end-to-end on this machine: Firecracker 1.12.1 + NanoVM booting
 Ubuntu 22.04 (Firecracker CI kernel + ext4 rootfs) to a serial root shell,
 interactive console commands, snapshot → stop → in-place restore → resumed VM,
-clone, and the proxy token-swap + MITM tests in `tests/run_tests.sh` (82 checks).
+clone, and the proxy token-swap + MITM tests in `tests/run_tests.sh` (84 checks).
 
 ## Design
 
@@ -183,7 +183,7 @@ The only ways a VM disappears are the ones you type: `nanovm rm <vm>`
 | `pull` | future API — explains itself, for now import local folders |
 | `run [--name][--cpus][--memory][--net][--dry-run][-d\|-i] <image>` | create + start |
 | `create`, `start`, `stop`, `restart`, `kill`, `rm [-f] [--wipe]` | lifecycle (`--wipe` = secure-erase instead of unlink) |
-| `ps [-a]`, `inspect`, `logs [-f]`, `console`, `ssh` | observe / enter (`console` is read-only) |
+| `ps [-a]`, `inspect`, `logs [-f]`, `console`, `ssh`, `exec <vm> -- <cmd>` | observe / enter (`console` is read-only; `exec` runs in a running vsock VM and returns its exit code) |
 | `clone <vm> <name>` | copy a stopped VM incl. disk+kernel (not `cp` — that word means file copy: use `share`) |
 | `wipe <vm>`, `wipe --vms`, `wipe --all [--yes]` | secure-erase a VM / all VMs / all NanoVM data |
 | `uninstall [--purge] [--yes]` | stop everything + remove installed binaries; `--purge` also erases all data |
@@ -397,7 +397,7 @@ pre-restore disk is kept as a backup until the load succeeds.
 make            # cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror …
 make install    # PREFIX=~/.local → ~/.local/bin/nanovm (DESTDIR= staging supported)
 make uninstall  # remove those binaries only; data/VMs kept (make purge = + erase all data)
-make test       # tests/run_tests.sh — 82 checks, no KVM/Firecracker needed
+make test       # tests/run_tests.sh — 84 checks, no KVM/Firecracker needed
                 # (needs python3 + curl for the proxy tests)
 ```
 

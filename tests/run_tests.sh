@@ -97,8 +97,13 @@ OUT=$(run ssh sshvm -- echo hi 2>&1); rc=$?
 check "ssh -- cmd parses and reaches guest_ip check" "[ $rc -ne 0 ] && echo \"\$OUT\" | grep -qi 'guest_ip'"
 OUT=$(run ssh nosuchvm -- echo hi 2>&1); rc=$?
 check "ssh -- cmd on missing VM fails cleanly" "[ $rc -ne 0 ] && echo \"\$OUT\" | grep -qi 'no such VM'"
+OUT=$(run exec nosuchvm -- echo hi 2>&1); rc=$?
+check "exec missing VM fails cleanly" "[ $rc -ne 0 ] && echo \"\$OUT\" | grep -qi 'no such VM'"
+OUT=$(run create --name execvm myimg >/dev/null 2>&1)
+OUT=$(run exec execvm -- echo hi 2>&1); rc=$?
+check "exec on stopped VM fails cleanly" "[ $rc -ne 0 ] && echo \"\$OUT\" | grep -qi 'not running'"
 OUT=$(run run myimg apt-get-update 2>&1); rc=$?
-check "run with trailing guest command rejected loudly (no exec yet)" "[ $rc -ne 0 ] && echo \"\$OUT\" | grep -qi 'unexpected argument'"
+check "run with trailing guest command rejected loudly (use exec)" "[ $rc -ne 0 ] && echo \"\$OUT\" | grep -qi 'unexpected argument'"
 OUT=$(run cp test1 whatever 2>&1); rc=$?
 check "cp no longer aliases whole-VM clone" "[ $rc -ne 0 ] && echo \"\$OUT\" | grep -q 'share push|pull'"
 # Stale pidfile (simulated host reboot): recycled pid must be treated

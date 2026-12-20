@@ -60,6 +60,10 @@ int nv_vm_share_push(const char *vm, const char *localpath, const char *guestdir
 int nv_vm_share_pull(const char *vm, const char *guestpath, const char *localpath);
 int nv_vm_share_ls(const char *vm, const char *guestdir);
 
+/* Docker-style exec in a running vsock VM via the share agent.
+ * Returns the guest command's exit code (125 on transport failure). */
+int nv_vm_exec(const char *name, char *const cmdargv[], int cmdargc);
+
 /* Pump pty <-> terminal until guest exits or user hits Ctrl-C. */
 int nv_vm_pump_console(int pty_master, pid_t fcpid);
 

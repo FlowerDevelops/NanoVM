@@ -1515,6 +1515,27 @@ int nv_vm_ssh(const char *name, const char *remote_cmd) {
 
 #define NV_SHARE_PORT 4096
 
+static int fd_write_all(int fd, const void *buf, size_t len) {
+    const char *p = buf;
+    while (len) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0) { if (errno == EINTR) continue; return -1; }
+        if (n == 0) return -1;
+        p += n; len -= (size_t)n;
+    }
+    return 0;
+}
+
+static void buf_append(char **buf, size_t *len, size_t *cap, const char *data, size_t n) {
+    if (*len + n + 1 > *cap) {
+        *cap = (*len + n + 1) * 2;
+        *buf = nv_xrealloc(*buf, *cap);
+    }
+    memcpy(*buf + *len, data, n);
+    *len += n;
+    (*buf)[*len] = '\0';
+}
+
 static int share_connect_fd(const char *vmdir, int quiet) {
     char path[1024];
     snprintf(path, sizeof(path), "%s/vsock.sock", vmdir);
@@ -1850,6 +1871,157 @@ int nv_vm_share_ls(const char *vm, const char *guestdir) {
                entries[i].name, entries[i].type == 'D' ? "/" : "");
     free(entries);
     return 0;
+}
+
+/* ---- exec (Docker-style, via the share agent's EXEC verb) ------------ */
+
+int nv_vm_exec(const char *name, char *const cmdargv[], int cmdargc) {
+    NvConfig c;
+    char vmdir[1024];
+    if (nv_vm_load(name, &c, vmdir, sizeof(vmdir)) != 0) {
+        fprintf(stderr, "nanovm: no such VM '%s'\n", name);
+        return 1;
+    }
+    if (!nv_vm_running_pid(name)) {
+        fprintf(stderr, "nanovm: VM '%s' is not running (start it first)\n", name);
+        return 1;
+    }
+    if (strcmp(c.net, "vsock") != 0) {
+        fprintf(stderr,
+                "nanovm: exec needs a vsock-mode VM (share agent channel).\n"
+                "Recreate with --net vsock: nanovm rm %s, then nanovm create --net vsock ...\n", name);
+        return 1;
+    }
+    if (cmdargc < 1) {
+        fprintf(stderr, "usage: nanovm exec <vm> [--] <command> [args...]\n");
+        return 2;
+    }
+    for (int i = 0; i < cmdargc; i++) {
+        if (strlen(cmdargv[i]) >= 2048 || strchr(cmdargv[i], '\n')) {
+            fprintf(stderr, "nanovm: exec: argument too long or contains a newline (unsupported)\n");
+            return 2;
+        }
+    }
+    int fd = share_connect_fd(vmdir, 0);
+    if (fd < 0) return 125;
+    char hdr[64];
+    int hn = snprintf(hdr, sizeof(hdr), "EXEC %d\n", cmdargc);
+    if (fd_write_all(fd, hdr, (size_t)hn) != 0) { close(fd); return 125; }
+    for (int i = 0; i < cmdargc; i++) {
+        if (fd_write_all(fd, cmdargv[i], strlen(cmdargv[i])) != 0 ||
+            fd_write_all(fd, "\n", 1) != 0) { close(fd); return 125; }
+    }
+
+    struct termios orig;
+    int have_term = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &orig) == 0;
+    if (have_term) {
+        struct termios raw = orig;
+        raw.c_lflag &= ~(unsigned)(ICANON | ECHO);
+        raw.c_cc[VMIN] = 0;
+        raw.c_cc[VTIME] = 1;
+        tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+    }
+    struct sigaction sa, oldint, oldterm;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigint;
+    sigaction(SIGINT, &sa, &oldint);
+    sigaction(SIGTERM, &sa, &oldterm);
+    g_got_sigint = 0;
+
+    char *pend = NULL;
+    size_t plen = 0, pcap = 0;
+    int stdin_open = 1, sock_open = 1, interrupted = 0;
+    char buf[8192];
+    while (sock_open) {
+        if (g_got_sigint) { interrupted = 1; break; }
+        struct pollfd pfd[2];
+        pfd[0].fd = stdin_open ? STDIN_FILENO : -1;
+        pfd[0].events = POLLIN; pfd[0].revents = 0;
+        pfd[1].fd = fd;
+        pfd[1].events = POLLIN; pfd[1].revents = 0;
+        int pr = poll(pfd, 2, 200);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (g_got_sigint) { interrupted = 1; break; }
+        if (stdin_open && (pfd[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+            if (n > 0) {
+                if (fd_write_all(fd, buf, (size_t)n) != 0) break;
+            } else {
+                stdin_open = 0;
+                shutdown(fd, SHUT_WR);
+            }
+        }
+        if (pfd[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+            ssize_t n = read(fd, buf, sizeof(buf));
+            if (n > 0) {
+                buf_append(&pend, &plen, &pcap, buf, (size_t)n);
+                /* Hold back the last 64 bytes so the trailing EXIT line
+                 * is never printed; everything older streams live. */
+                if (plen > 64) {
+                    size_t emit = plen - 64;
+                    ssize_t off = 0;
+                    while (off < (ssize_t)emit) {
+                        ssize_t w = write(STDOUT_FILENO, pend + off, emit - (size_t)off);
+                        if (w <= 0) break;
+                        off += w;
+                    }
+                    memmove(pend, pend + emit, plen - emit);
+                    plen -= emit;
+                    pend[plen] = '\0';
+                }
+            } else {
+                sock_open = 0;
+            }
+        }
+    }
+
+    /* Parse "EXIT <code>" out of the held-back tail. */
+    int code = 125;
+    const char *exit_at = NULL;
+    size_t exit_prefix = 0; /* bytes before the EXIT line to still print */
+    if (plen >= 5 && !strncmp(pend, "EXIT ", 5)) {
+        exit_at = pend;
+        exit_prefix = 0;
+    } else if (pend) {
+        const char *hit = NULL, *p = pend;
+        while (p < pend + plen) {
+            const char *m = memmem(p, plen - (size_t)(p - pend), "\nEXIT ", 6);
+            if (!m) break;
+            hit = m + 1; /* points at 'E' */
+            exit_prefix = (size_t)(hit - pend);
+            p = hit + 1;
+        }
+        exit_at = hit;
+    }
+    if (exit_at) {
+        code = atoi(exit_at + 5);
+        if (exit_prefix > 0) {
+            ssize_t off = 0;
+            while (off < (ssize_t)exit_prefix) {
+                ssize_t w = write(STDOUT_FILENO, pend + off, exit_prefix - (size_t)off);
+                if (w <= 0) break;
+                off += w;
+            }
+        }
+    } else if (!interrupted && pend) {
+        ssize_t off = 0;
+        while (off < (ssize_t)plen) {
+            ssize_t w = write(STDOUT_FILENO, pend + off, plen - (size_t)off);
+            if (w <= 0) break;
+            off += w;
+        }
+    }
+    free(pend);
+    sigaction(SIGINT, &oldint, NULL);
+    sigaction(SIGTERM, &oldterm, NULL);
+    if (have_term) tcsetattr(STDIN_FILENO, TCSANOW, &orig);
+    close(fd);
+    if (interrupted) {
+        fprintf(stderr, "\nnanovm exec: interrupted (guest command terminated)\n");
+        return 125;
+    }
+    if (code < 0 || code > 255) code = 125;
+    return code;
 }
 
 /* ---- snapshots ------------------------------------------------------- */

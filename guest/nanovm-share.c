@@ -11,6 +11,8 @@
  *   PUT <path> <size>\n<bytes>-> "OK <bytes_written>\n"
  *   GET <path>\n              -> "OK <size>\n<bytes>" | "ERR <msg>\n"
  *   LIST <path>\n             -> "OK\n" ("F <size> <name>\n"|"D 0 <name>\n")* "END\n"
+ *   EXEC <nargs>\n<arg>\n...  -> streamed stdout+stderr, then "EXIT <code>\n"
+ *                                (stdin is streamed from the host until half-close)
  *
  * Runs as root inside the guest (it is the guest's own agent, started by
  * systemd). The host end is a local Unix socket inside the owner's home
@@ -22,6 +24,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +32,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef AF_VSOCK
@@ -167,6 +171,100 @@ static void handle(int fd) {
         while ((r = read(in, buf, sizeof(buf))) > 0)
             if (write_all(fd, buf, (size_t)r) != 0) break;
         close(in);
+        return;
+    }
+    if (strncmp(line, "EXEC ", 5) == 0) {
+        /* Streamed command execution (nanovm exec): argv as lines, then
+         * bidirectional pump host<->child until the child exits. The
+         * final line on the stream is "EXIT <code>" (128+sig if killed).
+         * stderr is merged into stdout (single vsock stream). */
+        signal(SIGCHLD, SIG_DFL); /* main() ignores it; we need waitpid status here */
+        int nargs = atoi(line + 5);
+        if (nargs < 1 || nargs > 128) { write_all(fd, "ERR bad EXEC header\n", 20); return; }
+        char *args[129];
+        int okargs = 1;
+        for (int i = 0; i < nargs; i++) {
+            char abuf[2048];
+            if (read_line(fd, abuf, sizeof(abuf)) < 0) { okargs = 0; break; }
+            args[i] = strdup(abuf);
+            if (!args[i]) { okargs = 0; break; }
+        }
+        args[okargs ? nargs : 0] = NULL;
+        if (!okargs) {
+            for (int i = 0; i < nargs; i++) free(args[i]);
+            write_all(fd, "ERR bad EXEC args\n", 18);
+            return;
+        }
+        int inpipe[2], outpipe[2];
+        if (pipe(inpipe) != 0 || pipe(outpipe) != 0) {
+            for (int i = 0; i < nargs; i++) free(args[i]);
+            reply_err(fd, "pipe");
+            return;
+        }
+        pid_t pid = fork();
+        if (pid == 0) {
+            alarm(0); /* don't inherit the connection's alarm */
+            dup2(inpipe[0], STDIN_FILENO);
+            dup2(outpipe[1], STDOUT_FILENO);
+            dup2(outpipe[1], STDERR_FILENO);
+            close(inpipe[0]); close(inpipe[1]);
+            close(outpipe[0]); close(outpipe[1]);
+            close(fd);
+            execvp(args[0], args);
+            _exit(127);
+        }
+        close(inpipe[0]);
+        close(outpipe[1]);
+        for (int i = 0; i < nargs; i++) free(args[i]);
+        if (pid < 0) {
+            close(inpipe[1]); close(outpipe[0]);
+            reply_err(fd, "fork");
+            return;
+        }
+        int sock_open = 1, out_open = 1, in_open = 1, idle_after_eof = 0;
+        char buf[8192];
+        while (out_open) {
+            struct pollfd pfd[2];
+            pfd[0].fd = sock_open ? fd : -1;
+            pfd[0].events = POLLIN; pfd[0].revents = 0;
+            pfd[1].fd = outpipe[0];
+            pfd[1].events = POLLIN; pfd[1].revents = 0;
+            int pr = poll(pfd, 2, 200);
+            if (pr < 0) { if (errno == EINTR) continue; break; }
+            if (sock_open && (pfd[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+                ssize_t n = read(fd, buf, sizeof(buf));
+                if (n > 0) {
+                    if (in_open && write_all(inpipe[1], buf, (size_t)n) != 0) {
+                        close(inpipe[1]); in_open = 0;
+                    }
+                } else {
+                    if (in_open) { close(inpipe[1]); in_open = 0; }
+                    sock_open = 0;
+                }
+            }
+            if (pfd[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+                ssize_t n = read(outpipe[0], buf, sizeof(buf));
+                if (n > 0) {
+                    if (write_all(fd, buf, (size_t)n) != 0) { kill(pid, SIGTERM); break; }
+                } else {
+                    out_open = 0;
+                }
+            }
+            if (!sock_open && out_open && ++idle_after_eof > 10) {
+                kill(pid, SIGTERM); /* host went away: don't leave the command running */
+                break;
+            }
+        }
+        if (in_open) close(inpipe[1]);
+        close(outpipe[0]);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) { }
+        int code = 125;
+        if (WIFEXITED(st)) code = WEXITSTATUS(st);
+        else if (WIFSIGNALED(st)) code = 128 + WTERMSIG(st);
+        char resp[32];
+        int n = snprintf(resp, sizeof(resp), "EXIT %d\n", code);
+        write_all(fd, resp, (size_t)n);
         return;
     }
     if (strncmp(line, "LIST ", 5) == 0) {

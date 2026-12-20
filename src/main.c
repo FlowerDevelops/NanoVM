@@ -61,6 +61,8 @@ static void usage(FILE *out) {
 "  console <vm>                         follow serial log of a running VM (READ-ONLY; q leaves)\n"
 "  ssh <vm> [-- <cmd>...]               ssh to guest_ip (needs net + guest_ip in preset);\n"
 "                                       with --, run <cmd> in the guest and return its exit code\n"
+"  exec <vm> [--] <command> [args...]   run a command in a running vsock VM (Docker-style;\n"
+"                                       stdin/out streamed, guest exit code propagated)\n"
 "  share push <vm> <local-or-dir> <guest-dir>\n"
 "  share pull <vm> <guest-path> <local-or-dir>\n"
 "  share ls <vm> [guest-dir]            on-demand file sharing (vsock VMs only;\n"
@@ -851,7 +853,7 @@ static void print_completion(void) {
 "_nanovm() {\n"
 "  local cur prev\n"
 "  cur=\"${COMP_WORDS[COMP_CWORD]}\"\n"
-"  COMPREPLY=( $(compgen -W \"preset images import pull run create start stop restart kill ps rm wipe erase uninstall clone inspect logs console ssh share agent snapshot proxy net tui doctor completion --help --version\" -- \"$cur\") )\n"
+"  COMPREPLY=( $(compgen -W \"preset images import pull run create start stop restart kill ps rm wipe erase uninstall clone inspect logs console ssh share exec agent snapshot proxy net tui doctor completion --help --version\" -- \"$cur\") )\n"
 "}\n"
 "complete -F _nanovm nanovm\n", stdout);
 }
@@ -1028,6 +1030,39 @@ int main(int argc, char **argv) {
         }
         fprintf(stderr, "nanovm share: unknown subcommand '%s' (push|pull|ls)\n", argv[2]);
         return 2;
+    }
+    if (arg_is(cmd, "exec")) {
+        /* nanovm exec [-i] <vm> [--] <command> [args...] */
+        const char *vm = NULL;
+        int cmdstart = -1;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--") == 0) {
+                if (vm) { cmdstart = i + 1; break; }
+                if (i + 1 < argc) { vm = argv[i + 1]; cmdstart = i + 2; }
+                break;
+            }
+            if (argv[i][0] == '-' && argv[i][1]) {
+                if (!strcmp(argv[i], "-i") || !strcmp(argv[i], "--interactive") ||
+                    !strcmp(argv[i], "-t") || !strcmp(argv[i], "--tty") ||
+                    !strcmp(argv[i], "-it"))
+                    continue;
+                fprintf(stderr, "nanovm exec: unknown flag '%s'\n", argv[i]);
+                return 2;
+            }
+            vm = argv[i];
+            cmdstart = i + 1;
+            break;
+        }
+        if (!vm || cmdstart < 0 || cmdstart >= argc) {
+            fprintf(stderr, "usage: nanovm exec <vm> [--] <command> [args...]\n");
+            return 2;
+        }
+        if (strcmp(argv[cmdstart], "--") == 0) cmdstart++;
+        if (cmdstart >= argc) {
+            fprintf(stderr, "usage: nanovm exec <vm> [--] <command> [args...]\n");
+            return 2;
+        }
+        return nv_vm_exec(vm, &argv[cmdstart], argc - cmdstart);
     }
     if (arg_is(cmd, "agent")) {
         if (argc < 4) {
