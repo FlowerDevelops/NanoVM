@@ -97,18 +97,18 @@ static const NvAgentPreset agents[] = {
     { "claude-code", "Claude Code (Anthropic)",
       "Anthropic API used by Claude Code / Claude API clients",
       claude_domains, claude_envs, "claude",
-      "curl -fsSL https://claude.ai/install.sh | bash\n"
-      "[ -x \"$HOME/.local/bin/claude\" ] && ln -sf \"$HOME/.local/bin/claude\" /usr/local/bin/claude\ntrue" },
+      "curl -fsSL https://claude.ai/install.sh -o /tmp/nanovm-claude-install.sh && bash /tmp/nanovm-claude-install.sh\n"
+      "[ -x \"$HOME/.local/bin/claude\" ] && ln -sf \"$HOME/.local/bin/claude\" /usr/local/bin/claude" },
     { "codex", "Codex (OpenAI)",
       "OpenAI API + ChatGPT backend used by Muse",
       codex_domains, openai_envs, "codex",
-      "curl -fsSL https://chatgpt.com/codex/install.sh | bash\n"
-      "[ -x \"$HOME/.local/bin/codex\" ] && ln -sf \"$HOME/.local/bin/codex\" /usr/local/bin/codex\ntrue" },
+      "curl -fsSL https://chatgpt.com/codex/install.sh -o /tmp/nanovm-codex-install.sh && bash /tmp/nanovm-codex-install.sh\n"
+      "[ -x \"$HOME/.local/bin/codex\" ] && ln -sf \"$HOME/.local/bin/codex\" /usr/local/bin/codex" },
     { "opencode", "OpenCode (multi-provider)",
       "OpenCode with Anthropic/OpenAI/Google/xAI/Groq/DeepSeek/Mistral/OpenRouter keys",
       opencode_domains, opencode_envs, "opencode",
-      "curl -fsSL https://opencode.ai/install | bash\n"
-      "[ -x \"$HOME/.local/bin/opencode\" ] && ln -sf \"$HOME/.local/bin/opencode\" /usr/local/bin/opencode\ntrue" },
+      "curl -fsSL https://opencode.ai/install -o /tmp/nanovm-opencode-install.sh && bash /tmp/nanovm-opencode-install.sh\n"
+      "[ -x \"$HOME/.local/bin/opencode\" ] && ln -sf \"$HOME/.local/bin/opencode\" /usr/local/bin/opencode" },
     { "gemini", "Gemini CLI (Google)",
       "Google AI Studio / Gemini API used by gemini-cli",
       gemini_domains, gemini_envs, "gemini",
@@ -233,15 +233,23 @@ char *nv_agent_install_script(const char *agent_list) {
     size_t olen = 0;
     FILE *ms = open_memstream(&out, &olen);
     if (!ms) return nv_xstrdup("");
-    fputs("#!/bin/sh\n"
+    fputs("#!/bin/bash\n"
           "# NanoVM agent auto-installer — generated at VM create / agent set.\n"
           "# Runs inside the guest at first boot (nanovm-agent-install.service):\n"
           "# installs each selected agent CLI via its official installer.\n"
           "# Idempotent: agents already present are skipped. Logs: journalctl\n"
           "# -u nanovm-agent-install. Retry manually: systemctl start nanovm-agent-install\n"
           "set -u\n"
+          "# systemd system services do not set $HOME: default it before any use\n"
+          ": \"${HOME:=/root}\"; export HOME\n"
           "FAIL=0\n"
-          "mkdir -p /run/nanovm && rm -f /run/nanovm/agent-install.failed\n\n"
+          "mkdir -p /run/nanovm && rm -f /run/nanovm/agent-install.failed\n"
+          "# Wait briefly for the guest proxy bridge to actually listen\n"
+          "# (After= only orders process starts, not socket readiness).\n"
+          "if [ -n \"${http_proxy:-}\" ]; then\n"
+          "  _hp=${http_proxy#*://}; _hp=${_hp%%/*}; _h=${_hp%%:*}; _p=${_hp##*:}\n"
+          "  for _i in $(seq 1 60); do (exec 3<>/dev/tcp/$_h/$_p) 2>/dev/null && break; sleep 0.5; done\n"
+          "fi\n\n"
           "ensure_node() {\n"
           "  if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then return 0; fi\n"
           "  ver=v22.14.0; arch=$(uname -m)\n"
@@ -260,8 +268,14 @@ char *nv_agent_install_script(const char *agent_list) {
         fprintf(ms, "# %s (command: %s)\n", a->label, a->cli);
         fprintf(ms, "if ! command -v %s >/dev/null 2>&1; then\n", a->cli);
         fprintf(ms, "  echo \"nanovm-agents: installing %s (%s) ...\"\n", a->cli, a->label);
-        fprintf(ms, "  ( %s\n  ) || { echo \"nanovm-agents: %s install FAILED (see journal above)\"; FAIL=1; }\n",
-                a->install, a->cli);
+        fprintf(ms, "  install_ok=0\n");
+        fprintf(ms, "  for attempt in 1 2 3; do\n");
+        fprintf(ms, "    if ( %s\n    ); then install_ok=1; break; fi\n", a->install);
+        fprintf(ms, "    echo \"nanovm-agents: %s install attempt $attempt failed; retrying in 5s\"\n", a->cli);
+        fprintf(ms, "    sleep 5\n");
+        fprintf(ms, "  done\n");
+        fprintf(ms, "  [ \"$install_ok\" = 1 ] || { echo \"nanovm-agents: %s install FAILED (see journal above)\"; FAIL=1; }\n",
+                a->cli);
         fprintf(ms, "fi\n\n");
     }
     free(copy);

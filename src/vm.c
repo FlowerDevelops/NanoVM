@@ -455,8 +455,19 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
                     "Environment=HTTP_PROXY=%s\n"
                     "Environment=HTTPS_PROXY=%s\n",
                     proxy_url, proxy_url, proxy_url, proxy_url);
+        /* Systemd system services get no $HOME by default, and curl/npm
+         * need the MITM CA: the minimized image may have no system bundle
+         * to append to, so point tools at the injected CA file explicitly. */
+        fprintf(ums, "Environment=HOME=/root\n");
+        if (ca_host)
+            fprintf(ums,
+                    "Environment=SSL_CERT_FILE=%s\n"
+                    "Environment=NODE_EXTRA_CA_CERTS=%s\n"
+                    "Environment=REQUESTS_CA_BUNDLE=%s\n"
+                    "Environment=CURL_CA_BUNDLE=%s\n",
+                    ca_guest, ca_guest, ca_guest, ca_guest);
         fprintf(ums,
-                "ExecStart=/bin/sh /usr/local/lib/nanovm/install-agents.sh\n"
+                "ExecStart=/bin/bash /usr/local/lib/nanovm/install-agents.sh\n"
                 "[Install]\n"
                 "WantedBy=multi-user.target\n");
         fclose(ums);
@@ -894,6 +905,12 @@ static int wait_for_agent_clis(const char *vmdir, const char *agent_list, int pt
                 char buf[4096];
                 ssize_t n = read(pty_master, buf, sizeof(buf));
                 if (n > 0) {
+                    /* End any pending progress line before console output
+                     * so the two don't garble into each other mid-line. */
+                    if (last_progress >= 0) {
+                        (void)!write(STDOUT_FILENO, "\n", 1);
+                        last_progress = -1;
+                    }
                     ssize_t off = 0;
                     while (off < n) {
                         ssize_t w = write(STDOUT_FILENO, buf + off, (size_t)(n - off));
