@@ -778,7 +778,7 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
 
     if (arg_is(cmd, "--version") || arg_is(cmd, "-v") || arg_is(cmd, "version")) {
-        printf("NanoVM %s (Firecracker MicroVM manager, native C, no external libraries)\n",
+        printf("NanoVM %s (Firecracker MicroVM manager, native C)\n",
                NANOVM_VERSION);
         return 0;
     }

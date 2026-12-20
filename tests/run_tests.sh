@@ -324,6 +324,16 @@ printf 'q' > "$TMP/tui-in"
 OUT=$(cd "$ROOT" && NANOVM_HOME="$NANOVM_HOME" NANOVM_CONFIG="$NANOVM_CONFIG" timeout 8 script -qec "$BIN tui" "$TMP/tui-typescript" < "$TMP/tui-in" 2>&1 || true)
 check "tui renders dashboard and quits on q" "grep -aq NanoVM '$TMP/tui-typescript' 2>/dev/null || echo \"\$OUT\" | grep -aq NanoVM"
 
+echo "== installer: all-distro script (dry-run/help only; real install tested manually) =="
+OUT=$(sh "$ROOT/scripts/install.sh" --help 2>&1); rc=$?
+check "install.sh --help documents options" "[ $rc -eq 0 ] && echo \"\$OUT\" | grep -q -- '--with-image' && echo \"\$OUT\" | grep -q -- '--system'"
+OUT=$(sh "$ROOT/scripts/install.sh" --dry-run --prefix "$TMP/drypfx" 2>&1); rc=$?
+check "install.sh --dry-run prints plan, installs nothing" "[ $rc -eq 0 ] && echo \"\$OUT\" | grep -q 'package-manager=' && echo \"\$OUT\" | grep -q \"make install PREFIX=$TMP/drypfx\" && [ ! -e '$TMP/drypfx/bin/nanovm' ]"
+OUT=$(sh "$ROOT/scripts/install.sh" --dry-run --system 2>&1)
+check "install.sh --system dry-run targets /usr/local" "echo \"\$OUT\" | grep -q 'PREFIX=/usr/local'"
+OUT=$(sh "$ROOT/scripts/install-firecracker.sh" --help 2>&1); rc=$?
+check "install-firecracker.sh --help" "[ $rc -eq 0 ] && echo \"\$OUT\" | grep -q 'prefix'"
+
 echo "== uninstall + erase-all (binaries vs data are separate) =="
 OUT=$(run wipe --all </dev/null 2>&1); rc=$?
 check "wipe --all without --yes refuses (non-interactive)" "[ $rc -ne 0 ] && [ -f '$NANOVM_HOME/vms/test1/vm.conf' ]"

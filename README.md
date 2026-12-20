@@ -19,7 +19,7 @@ nanovm run -i --name demo ubuntu-fc     # boots in well under a second
 Verified end-to-end on this machine: Firecracker 1.12.1 + NanoVM booting
 Ubuntu 22.04 (Firecracker CI kernel + ext4 rootfs) to a serial root shell,
 interactive console commands, snapshot → stop → in-place restore → resumed VM,
-clone, and the proxy token-swap + MITM tests in `tests/run_tests.sh` (67 checks).
+clone, and the proxy token-swap + MITM tests in `tests/run_tests.sh` (71 checks).
 
 ## Design
 
@@ -57,6 +57,42 @@ clone, and the proxy token-swap + MITM tests in `tests/run_tests.sh` (67 checks)
   this honestly and exits non-zero; today you import a folder you obtained
   however you like (`nanovm preset export` makes sharing folders easy).
   Your future API only needs to serve these preset folders.
+
+## Install (all Linux distros)
+
+One command — from a checkout, or piped from anywhere (it downloads the
+repo, installs build dependencies for your distro, builds, installs,
+and fetches a checksum-verified Firecracker):
+
+```sh
+# from anywhere:
+curl -fsSL https://raw.githubusercontent.com/FlowerDevelops/NanoVM/master/scripts/install.sh | sh
+# …with flags:  curl -fsSL …/install.sh | sh -s -- --system --with-image
+
+# or from a clone:
+git clone https://github.com/FlowerDevelops/NanoVM.git && cd NanoVM
+scripts/install.sh            # user install to ~/.local (default)
+scripts/install.sh --system   # system install to /usr/local
+scripts/install.sh --help     # all options
+```
+
+`install.sh` detects your package manager — **apt** (Debian/Ubuntu and
+derivatives), **dnf/yum** (Fedora/RHEL), **pacman** (Arch),
+**zypper** (openSUSE), **apk** (Alpine/musl), **xbps** (Void), or
+**emerge** (Gentoo) — installs the compiler/toolchain plus recommended
+runtime deps (OpenSSL headers for the HTTPS MITM, `debugfs`, curl,
+iproute2, python3), builds with `make`, installs, and downloads
+Firecracker to `<prefix>/bin`. Useful flags: `--prefix DIR`,
+`--with-image` (also build + import the verified Ubuntu image),
+`--no-firecracker`, `--skip-deps`, `--dry-run` (print the plan).
+Re-running is safe. NanoVM itself then needs a virtualization-capable
+host: check with `nanovm doctor` (`/dev/kvm`).
+
+Windows is **not supported yet** (Firecracker/KVM is Linux-only); a
+future path is WSL2 with nested virtualization — later.
+
+Prefer doing it by hand? The Quickstart below is exactly what the
+script automates.
 
 ## Quickstart
 
@@ -348,7 +384,7 @@ pre-restore disk is kept as a backup until the load succeeds.
 make            # cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror …
 make install    # PREFIX=~/.local → ~/.local/bin/nanovm (DESTDIR= staging supported)
 make uninstall  # remove those binaries only; data/VMs kept (make purge = + erase all data)
-make test       # tests/run_tests.sh — 67 checks, no KVM/Firecracker needed
+make test       # tests/run_tests.sh — 71 checks, no KVM/Firecracker needed
                 # (needs python3 + curl for the proxy tests)
 ```
 
