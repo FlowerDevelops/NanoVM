@@ -2268,6 +2268,7 @@ int nv_vm_snapshot_fork(const char *vm, const char *snap, const char *new_name) 
     (void)nv_fsync_dir(dstdir);
     free(dstdir);
     if (rc != 0) return 1;
+    if (*sc.agent) (void)nv_proxy_setup_for_agents(sc.agent);
     printf("Created VM '%s' from snapshot '%s' of '%s' (disk only, stopped; start it with: nanovm start %s)\n",
            new_name, snap, vm, new_name);
     return 0;

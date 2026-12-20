@@ -27,6 +27,11 @@ int nv_proxy_test(const char *host);
 int nv_proxy_preset_list_cmd(void);
 int nv_proxy_preset_apply(const char *name);
 int nv_proxy_restart(void);
+/* Restart the standalone proxy daemon only if it is currently running. */
+int nv_proxy_restart_if_running(void);
+/* Auto-apply host presets for a comma-separated agent list (quiet when
+ * already applied). Returns 1 if any proxy config changed. */
+int nv_proxy_setup_for_agents(const char *agent_list);
 /* Ensure the MITM CA exists in the config dir and return its cert path
  * (static buffer), or NULL when MITM is not compiled in. Never prints
  * key material; the key file is 0600. */

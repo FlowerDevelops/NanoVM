@@ -87,6 +87,13 @@ OUT=$(run agent set nosuchvm claude-code 2>&1); rc=$?
 check "agent set missing VM rejected" "[ $rc -ne 0 ] && echo \"\$OUT\" | grep -qi 'no such VM'"
 OUT=$(run create --name defnetvm --agent codex myimg 2>&1); rc=$?
 check "--agent without --net defaults to vsock" "[ $rc -eq 0 ] && grep -q '^net=vsock' '$NANOVM_HOME/vms/defnetvm/vm.conf'"
+OUT=$(run create --name proxiedvm --agent gemini myimg 2>&1); rc=$?
+check "create --agent auto-applies host proxy preset" "[ $rc -eq 0 ] && grep -q '^allow=generativelanguage.googleapis.com' '$NANOVM_CONFIG/proxy.conf' && grep -q 'sub=nv-fake-google-key=' '$NANOVM_CONFIG/secrets.conf'"
+if "$BIN" doctor 2>/dev/null | grep -q 'compiled in,'; then
+  check "auto proxy setup enables mitm=on" "grep -q '^mitm=on' '$NANOVM_CONFIG/proxy.conf'"
+else
+  ok "auto proxy setup mitm check skipped (no OpenSSL build)"
+fi
 OUT=$(run create --name fakevm myimg >/dev/null 2>&1)
 python3 -c 'import os,sys; os.execv(sys.argv[2], ["firecracker", sys.argv[1], "30"])' "$NANOVM_HOME/vms/fakevm/fc.sock" "$(command -v sleep)" & FAKEPID=$!
 printf '%s\n' "$FAKEPID" > "$NANOVM_HOME/vms/fakevm/fc.pid"

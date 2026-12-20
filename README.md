@@ -19,7 +19,7 @@ nanovm run -i --name demo ubuntu-fc     # boots in well under a second
 Verified end-to-end on this machine: Firecracker 1.12.1 + NanoVM booting
 Ubuntu 22.04 (Firecracker CI kernel + ext4 rootfs) to a serial root shell,
 interactive console commands, snapshot → stop → in-place restore → resumed VM,
-clone, and the proxy token-swap + MITM tests in `tests/run_tests.sh` (88 checks).
+clone, and the proxy token-swap + MITM tests in `tests/run_tests.sh` (90 checks).
 
 ## Design
 
@@ -245,13 +245,17 @@ env vars in the guest, real-token placeholders on the host, and MITM
 for HTTPS token swap:
 
 ```sh
-# Host: merge allowlist rules + secret placeholders into your config
+# Guest VM: fake-token env + MITM CA baked in at create time.
+# The host proxy for these agents is set up AUTOMATICALLY by
+# create/run --agent, agent set, start, and snapshot fork (allowlist +
+# secret placeholders + mitm=on; a running standalone proxy is restarted).
+nanovm run -i --net vsock --agent claude-code,codex ubuntu-fc
+
+# Manual equivalent (idempotent) + the one step you must do yourself:
 nanovm proxy preset apply claude-code    # codex | opencode | gemini | copilot | dev
 $EDITOR ~/.config/nanovm/secrets.conf    # replace PUT_REAL_*_HERE with real keys (chmod 600)
-nanovm proxy restart
-
-# Guest VM: fake-token env + MITM CA baked in at create time
-nanovm run -i --net vsock --agent claude-code,codex ubuntu-fc
+nanovm proxy restart                     # standalone daemon only; per-VM vsock
+                                         # proxies load config fresh at VM start
 ```
 
 Inside the guest, `ANTHROPIC_API_KEY=nv-fake-anthropic-key` (etc.) is
@@ -397,7 +401,7 @@ pre-restore disk is kept as a backup until the load succeeds.
 make            # cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror …
 make install    # PREFIX=~/.local → ~/.local/bin/nanovm (DESTDIR= staging supported)
 make uninstall  # remove those binaries only; data/VMs kept (make purge = + erase all data)
-make test       # tests/run_tests.sh — 88 checks, no KVM/Firecracker needed
+make test       # tests/run_tests.sh — 90 checks, no KVM/Firecracker needed
                 # (needs python3 + curl for the proxy tests)
 ```
 

@@ -1678,7 +1678,8 @@ static int file_has_fake(const char *content, const char *fake) {
     return found;
 }
 
-int nv_proxy_preset_apply(const char *name) {
+static int apply_preset_internal(const char *name, int verbose, int *changed_out) {
+    if (changed_out) *changed_out = 0;
     const NvAgentPreset *agent = nv_agent_lookup(name);
     const NvProxyPreset *pp = agent ? NULL : nv_proxy_preset_lookup(name);
     if (!agent && !pp) {
@@ -1718,9 +1719,11 @@ int nv_proxy_preset_apply(const char *name) {
         }
     }
     int want_mitm = agent != NULL;
+    int added_mitm = 0;
     if (want_mitm && !strstr(conf, "mitm=")) {
 #ifdef HAVE_OPENSSL
         fprintf(ms, "mitm=on\n");
+        added_mitm = 1;
 #else
         fprintf(ms, "# mitm=on (uncomment after rebuilding with OpenSSL headers:\n"
                     "# HTTPS token swap for agents needs the TLS MITM build)\n");
@@ -1745,6 +1748,7 @@ int nv_proxy_preset_apply(const char *name) {
                     "nanovm: refusing to touch %s (mode %03o is group/world readable).\n"
                     "Fix first: chmod 600 %s\n",
                     secpath, (unsigned)(st.st_mode & 0777), secpath);
+            if (changed_out) *changed_out = added_domains + added_mitm;
             return 1;
         }
         char *sec = NULL;
@@ -1781,17 +1785,62 @@ int nv_proxy_preset_apply(const char *name) {
         }
     }
 
-    printf("Applied proxy preset '%s': %d allow rule(s) added to %s\n",
-           agent ? agent->name : pp->name, added_domains, confpath);
-    if (agent) {
-        printf("Added %d secret placeholder(s) to %s (chmod 600).\n"
-               "NEXT: edit that file and replace PUT_REAL_*_HERE with your real\n"
-               "API keys, then `nanovm proxy restart` and restart your VMs.\n"
-               "Guest side: create VMs with --agent %s so they receive the\n"
-               "fake-token env vars (and the MITM CA when mitm=on).\n",
-               added_secrets, secpath, agent->name);
+    {
+        int changed = added_domains + added_secrets + added_mitm;
+        if (changed_out) *changed_out = changed;
+        if (verbose) {
+            printf("Applied proxy preset '%s': %d allow rule(s) added to %s\n",
+                   agent ? agent->name : pp->name, added_domains, confpath);
+            if (agent) {
+                printf("Added %d secret placeholder(s) to %s (chmod 600).\n"
+                       "NEXT: edit that file and replace PUT_REAL_*_HERE with your real\n"
+                       "API keys, then `nanovm proxy restart` and restart your VMs.\n"
+                       "Guest side: create VMs with --agent %s so they receive the\n"
+                       "fake-token env vars (and the MITM CA when mitm=on).\n",
+                       added_secrets, secpath, agent->name);
+            }
+        } else if (changed > 0) {
+            printf("nanovm: host proxy preset '%s' applied (+%d allow rule(s), +%d secret placeholder(s)%s)%s\n",
+                   agent ? agent->name : pp->name, added_domains, added_secrets,
+                   added_mitm ? ", mitm=on" : "",
+                   added_secrets > 0 ? " — fill real keys in secrets.conf" : "");
+        }
     }
     return 0;
+}
+
+int nv_proxy_preset_apply(const char *name) {
+    return apply_preset_internal(name, 1, NULL);
+}
+
+int nv_proxy_restart_if_running(void) {
+    if (!proxy_running_pid()) return 0;
+    printf("nanovm: restarting standalone proxy daemon to load new rules...\n");
+    return nv_proxy_restart();
+}
+
+/* Auto-apply host proxy presets for a comma-separated agent list (used
+ * by create/run --agent, agent set, start of an agent VM, snapshot
+ * fork). Quiet when everything is already applied. Returns 1 if any
+ * config actually changed (so callers can note that a *running* VM's
+ * per-VM proxy needs a restart to pick the change up). */
+int nv_proxy_setup_for_agents(const char *agent_list) {
+    if (!agent_list || !*agent_list) return 0;
+    char *copy = nv_xstrdup(agent_list);
+    char *save = NULL;
+    int changed = 0;
+    for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        tok = nv_trim(tok);
+        if (!*tok || !nv_agent_lookup(tok)) continue;
+        int ch = 0;
+        int rc = apply_preset_internal(tok, 0, &ch);
+        if (ch) changed = 1;
+        if (rc != 0)
+            fprintf(stderr, "nanovm: warning: host proxy setup for agent '%s' incomplete (see above); continuing\n", tok);
+    }
+    free(copy);
+    if (changed) (void)nv_proxy_restart_if_running();
+    return changed;
 }
 
 int nv_proxy_restart(void) {

@@ -30,7 +30,10 @@ allowlist, but tokens inside TLS cannot be swapped.
 ## Use (3 steps)
 
 ```sh
-# 1. Host side: allowlist + secret placeholders (merges, idempotent)
+# 1. Host side: allowlist + secret placeholders (merges, idempotent).
+#    NOTE: create/run --agent, agent set, start, and snapshot fork do
+#    this automatically for their VM's agents — this manual command is
+#    only the explicit equivalent.
 nanovm proxy preset apply claude-code        # also: codex, opencode, gemini, copilot, dev
 #    then put your REAL keys in ~/.config/nanovm/secrets.conf
 #    (replace PUT_REAL_*_HERE; file is chmod 600; guest never sees it)

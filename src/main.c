@@ -655,6 +655,10 @@ static int cmd_run_create(int argc, char **argv, int is_create) {
         snprintf(opts.net, sizeof(opts.net), "%s", "vsock");
         fprintf(stderr, "nanovm: --agent given without --net: defaulting to net=vsock\n");
     }
+    /* Agent VMs get their host proxy set up automatically (allowlist +
+     * secret placeholders + mitm=on); dry-run stays side-effect free. */
+    if (*opts.agent && !opts.dry_run)
+        (void)nv_proxy_setup_for_agents(opts.agent);
     if (opts.dry_run) {
         /* Dry run: validate against the image without enabling the VM. */
         char *idir = nv_image_dir(image);
@@ -925,6 +929,15 @@ int main(int argc, char **argv) {
         }
         int inter = has_flag(argc, argv, "-i", "--interactive");
         int dry = has_flag(argc, argv, "--dry-run", NULL);
+        if (!dry) {
+            NvConfig sc;
+            char svmdir[1024];
+            if (nv_vm_load(n, &sc, svmdir, sizeof(svmdir)) == 0 && *sc.agent) {
+                int was_running = nv_vm_running_pid(n) != 0;
+                if (nv_proxy_setup_for_agents(sc.agent) && was_running)
+                    fprintf(stderr, "nanovm: proxy rules changed; restart '%s' to load them in its per-VM proxy\n", n);
+            }
+        }
         return nv_vm_start(n, inter, dry);
     }
     if (arg_is(cmd, "stop")) {
@@ -1100,6 +1113,7 @@ int main(int argc, char **argv) {
         if (arg_is(argv[2], "set")) {
             if (argc < 5) { fprintf(stderr, "usage: nanovm agent set <vm> <agents>\n"); return 2; }
             if (argc > 5) { fprintf(stderr, "nanovm: agent set: unexpected argument '%s'\n", argv[5]); return 2; }
+            if (*argv[4]) (void)nv_proxy_setup_for_agents(argv[4]);
             return nv_vm_agent_set(argv[3], argv[4]);
         }
         if (arg_is(argv[2], "show") || arg_is(argv[2], "ls")) {
