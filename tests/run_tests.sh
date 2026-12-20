@@ -334,6 +334,10 @@ OUT=$(sh "$ROOT/scripts/install.sh" --dry-run --system 2>&1)
 check "install.sh --system dry-run targets /usr/local" "echo \"\$OUT\" | grep -q 'PREFIX=/usr/local'"
 OUT=$(sh "$ROOT/scripts/install-firecracker.sh" --help 2>&1); rc=$?
 check "install-firecracker.sh --help" "[ $rc -eq 0 ] && echo \"\$OUT\" | grep -q 'prefix'"
+BEFORE_VER=$(cat "$ROOT/VERSION")
+OUT=$(sh "$ROOT/scripts/publish-release.sh" 9.9.9 --dry-run 2>&1); rc=$?
+AFTER_VER=$(cat "$ROOT/VERSION")
+check "publish-release.sh dry-run plans everything, changes nothing" "[ $rc -eq 0 ] && echo \"\$OUT\" | grep -q 'scripts/release.sh' && echo \"\$OUT\" | grep -q 'gh release upload' && [ \"$AFTER_VER\" = \"$BEFORE_VER\" ]"
 
 echo "== uninstall + erase-all (binaries vs data are separate) =="
 OUT=$(run wipe --all </dev/null 2>&1); rc=$?

@@ -70,7 +70,23 @@ export NANOVM_GPG_KEY=<subkey-id>   # release.sh will prompt for touch/PIN local
 
 There is deliberately **no** step that sends this key to GitHub or any CI.
 
-## Cutting a release (locally — this is the signed one)
+## Cutting a release (one command: `publish-release.sh`)
+
+```sh
+scripts/publish-release.sh 0.2.0            # dry-run: prints every step, changes nothing
+scripts/publish-release.sh 0.2.0 --execute  # bump + commit + test + sign + tag + CI-wait + upload + verify
+```
+
+`--execute` requires a clean tree, `gh` login, and the pinned signing
+key's secret part on this machine; it bumps `VERSION`/`src/main.c`,
+commits, pushes, builds/signs via `scripts/release.sh`
+(`NANOVM_REQUIRE_SIGN=1` — unsigned output aborts *before* tagging),
+verifies signatures + checksums, tags `v<VER>`, waits for CI, uploads
+the signed artifacts over CI's unsigned ones, sets the release notes,
+and re-downloads + verifies the published assets. The manual flow
+below is exactly what it automates, step for step.
+
+## Cutting a release (locally — this is the signed one, manual flow)
 
 ```sh
 # 1. Bump the version in BOTH places (release.sh warns if they disagree):

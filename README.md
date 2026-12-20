@@ -19,7 +19,7 @@ nanovm run -i --name demo ubuntu-fc     # boots in well under a second
 Verified end-to-end on this machine: Firecracker 1.12.1 + NanoVM booting
 Ubuntu 22.04 (Firecracker CI kernel + ext4 rootfs) to a serial root shell,
 interactive console commands, snapshot → stop → in-place restore → resumed VM,
-clone, and the proxy token-swap + MITM tests in `tests/run_tests.sh` (72 checks).
+clone, and the proxy token-swap + MITM tests in `tests/run_tests.sh` (73 checks).
 
 ## Design
 
@@ -384,7 +384,7 @@ pre-restore disk is kept as a backup until the load succeeds.
 make            # cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror …
 make install    # PREFIX=~/.local → ~/.local/bin/nanovm (DESTDIR= staging supported)
 make uninstall  # remove those binaries only; data/VMs kept (make purge = + erase all data)
-make test       # tests/run_tests.sh — 72 checks, no KVM/Firecracker needed
+make test       # tests/run_tests.sh — 73 checks, no KVM/Firecracker needed
                 # (needs python3 + curl for the proxy tests)
 ```
 
@@ -404,7 +404,9 @@ token-substitution counts (never the secret values).
 ## Releases (PGP-signed)
 
 ```sh
-make release        # = scripts/release.sh → dist/nanovm-<ver>.tar.gz
+scripts/publish-release.sh 0.2.0            # dry-run: prints the whole publish plan
+scripts/publish-release.sh 0.2.0 --execute  # bump+commit+test+sign+tag+CI+upload+verify
+make release        # = scripts/release.sh (build+sign only) → dist/nanovm-<ver>.tar.gz
                     #   + SHA256SUMS + detached PGP signatures (.asc)
 ```
 
