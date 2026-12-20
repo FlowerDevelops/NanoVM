@@ -37,7 +37,9 @@ fi
 
 command -v curl >/dev/null 2>&1 || { echo "error: need curl on the host to fetch $CLI" >&2; exit 1; }
 
-WORK=$(mktemp -d)
+# Stage under DEST (same filesystem as the final binary), not /tmp:
+# /tmp is often a small tmpfs and the installer downloads ~300MB.
+WORK=$(mktemp -d "$DEST/.staging.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT INT TERM
 export HOME="$WORK/home"
 mkdir -p "$HOME/.local/bin"

@@ -641,6 +641,9 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
     }
     if (ca_host) {
         char line[1400];
+        /* Minimized images may lack /etc/ssl entirely (debugfs mkdir does
+         * not create parents, and write fails without it). */
+        strncat(cmds, "mkdir /etc/ssl\n", sizeof(cmds) - strlen(cmds) - 1);
         strncat(cmds, "mkdir /usr/local/share/ca-certificates\n", sizeof(cmds) - strlen(cmds) - 1);
         strncat(cmds, "rm /usr/local/share/ca-certificates/nanovm-ca.crt\n", sizeof(cmds) - strlen(cmds) - 1);
         strncat(cmds, "rm /etc/ssl/nanovm-ca.crt\n", sizeof(cmds) - strlen(cmds) - 1);
@@ -648,6 +651,9 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
         strncat(cmds, line, sizeof(cmds) - strlen(cmds) - 1);
         snprintf(line, sizeof(line), "write %s /etc/ssl/nanovm-ca.crt\n", capath_tmp);
         strncat(cmds, line, sizeof(cmds) - strlen(cmds) - 1);
+        /* Public certs: world-readable in the guest (host temp copy is 0600). */
+        strncat(cmds, "sif /usr/local/share/ca-certificates/nanovm-ca.crt mode 0100644\n", sizeof(cmds) - strlen(cmds) - 1);
+        strncat(cmds, "sif /etc/ssl/nanovm-ca.crt mode 0100644\n", sizeof(cmds) - strlen(cmds) - 1);
         if (have_bundle) {
             strncat(cmds, "mkdir /etc/ssl/certs\n", sizeof(cmds) - strlen(cmds) - 1);
             strncat(cmds, "rm /etc/ssl/certs/ca-certificates.crt\n", sizeof(cmds) - strlen(cmds) - 1);
