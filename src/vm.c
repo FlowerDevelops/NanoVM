@@ -406,13 +406,42 @@ static void guest_prep_vsock(const char *vmdir, const char *rootfs_path, int pro
     free(out);
 }
 
+/* Locate scripts/fetch-agent-cli.sh (host-side binary fetcher):
+ * $NANOVM_FETCH_AGENT_SCRIPT, then next to the executable in repo
+ * layout (<root>/scripts/...) and installed layout
+ * (<prefix>/share/nanovm/scripts/...), then ./scripts from cwd. */
+static char *find_fetch_script(void) {
+    const char *env = getenv("NANOVM_FETCH_AGENT_SCRIPT");
+    if (env && *env && access(env, X_OK) == 0) return nv_xstrdup(env);
+    char exepath[1024];
+    ssize_t n = readlink("/proc/self/exe", exepath, sizeof(exepath) - 1);
+    if (n > 0) {
+        exepath[n] = '\0';
+        char *slash = strrchr(exepath, '/');
+        if (slash) {
+            *slash = '\0';
+            const char *rel[] = { "scripts/fetch-agent-cli.sh",
+                                   "../share/nanovm/scripts/fetch-agent-cli.sh", NULL };
+            for (int i = 0; rel[i]; i++) {
+                char *cand = nv_path_join(exepath, rel[i]);
+                if (access(cand, X_OK) == 0) return cand;
+                free(cand);
+            }
+        }
+    }
+    if (access("scripts/fetch-agent-cli.sh", X_OK) == 0)
+        return nv_xstrdup("./scripts/fetch-agent-cli.sh");
+    return NULL;
+}
+
 /* Inject agent-preset guest config into a VM rootfs copy (debugfs, no
  * mounting): /etc/profile.d/nanovm-agent.sh with FAKE token env vars
  * (+ MITM CA trust vars when an MITM CA is available), the CA cert
  * itself, and the CA appended to the system bundle when present.
  * Best-effort: warns only, like guest_prep_vsock. */
 static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const char *agent_list,
-                             const char *net, int proxy_port, const char *host_ip) {
+                             const char *net, int proxy_port, const char *host_ip,
+                             const char *arch) {
     const char *ca_host = nv_proxy_ensure_ca(); /* NULL without OpenSSL build */
     const char *ca_guest = ca_host ? "/etc/ssl/nanovm-ca.crt" : NULL;
     char *script = nv_agent_profile_script(agent_list, ca_guest);
@@ -523,6 +552,59 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
         if (nv_copy_file(ca_host, capath_tmp) != 0) ca_host = NULL;
     }
 
+    /* Host-side fetch for binary-distributed agents (claude-code, codex,
+     * opencode): download ON THE HOST now (cache in
+     * ~/.config/nanovm/agent-cache/<agent>/) and inject the binary, so
+     * the guest never downloads it through the proxy/CA at boot. The
+     * in-guest installer service stays as fallback (it skips CLIs
+     * already present). Skipped under NANOVM_SKIP_AGENT_FETCH (tests). */
+    char fetched_clis[8][64];
+    char fetched_paths[8][1024];
+    int nfetched = 0;
+    if (!getenv("NANOVM_SKIP_AGENT_FETCH")) {
+        char *acopy = nv_xstrdup(agent_list);
+        char *asave = NULL;
+        for (char *tok = strtok_r(acopy, ",", &asave); tok && nfetched < 8; tok = strtok_r(NULL, ",", &asave)) {
+            tok = nv_trim(tok);
+            const NvAgentPreset *a = nv_agent_lookup(tok);
+            if (!a || !a->fetch_url) continue;
+            char *helper = find_fetch_script();
+            if (!helper) {
+                fprintf(stderr, "nanovm: warning: fetch-agent-cli.sh not found; %s will install in-guest on first boot\n",
+                        a->cli);
+                break;
+            }
+            char cachedir[1024];
+            snprintf(cachedir, sizeof(cachedir), "%s/agent-cache/%s", nv_config_dir(), a->name);
+            nv_mkdir_p(cachedir);
+            char *fargv[6];
+            int fai = 0;
+            fargv[fai++] = "sh";
+            fargv[fai++] = helper;
+            fargv[fai++] = (char *)a->name;
+            fargv[fai++] = cachedir;
+            if (arch && *arch) fargv[fai++] = (char *)arch;
+            fargv[fai] = NULL;
+            fprintf(stderr, "nanovm: fetching %s on the host (cached in %s)...\n", a->cli, cachedir);
+            char *out = NULL;
+            int frc = run_capture(fargv, &out);
+            char binpath[1200];
+            snprintf(binpath, sizeof(binpath), "%s/%s", cachedir, a->cli);
+            free(helper);
+            if (frc == 0 && access(binpath, X_OK) == 0) {
+                snprintf(fetched_clis[nfetched], sizeof(fetched_clis[0]), "%s", a->cli);
+                snprintf(fetched_paths[nfetched], sizeof(fetched_paths[0]), "%s", binpath);
+                nfetched++;
+            } else {
+                fprintf(stderr,
+                        "nanovm: warning: host fetch of %s failed (falling back to in-guest install on first boot):\n%s\n",
+                        a->cli, out ? out : "(no output)");
+            }
+            free(out);
+        }
+        free(acopy);
+    }
+
     char cmds[8192];
     cmds[0] = '\0';
     strncat(cmds, "mkdir /etc/profile.d\n", sizeof(cmds) - strlen(cmds) - 1);
@@ -547,6 +629,15 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
         strncat(cmds, "sif /etc/systemd/system/nanovm-agent-install.service mode 0100644\n", sizeof(cmds) - strlen(cmds) - 1);
         strncat(cmds, "rm /etc/systemd/system/multi-user.target.wants/nanovm-agent-install.service\n", sizeof(cmds) - strlen(cmds) - 1);
         strncat(cmds, "symlink /etc/systemd/system/multi-user.target.wants/nanovm-agent-install.service /etc/systemd/system/nanovm-agent-install.service\n", sizeof(cmds) - strlen(cmds) - 1);
+    }
+    for (int i = 0; i < nfetched; i++) {
+        char line[1400];
+        snprintf(line, sizeof(line), "rm /usr/local/bin/%s\n", fetched_clis[i]);
+        strncat(cmds, line, sizeof(cmds) - strlen(cmds) - 1);
+        snprintf(line, sizeof(line), "write %s /usr/local/bin/%s\n", fetched_paths[i], fetched_clis[i]);
+        strncat(cmds, line, sizeof(cmds) - strlen(cmds) - 1);
+        snprintf(line, sizeof(line), "sif /usr/local/bin/%s mode 0100755\n", fetched_clis[i]);
+        strncat(cmds, line, sizeof(cmds) - strlen(cmds) - 1);
     }
     if (ca_host) {
         char line[1400];
@@ -597,6 +688,11 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
                agent_list);
         printf("nanovm: agent CLIs auto-install on first boot (systemd nanovm-agent-install; "
                "logs: journalctl -u nanovm-agent-install) — needs guest network (vsock/tap)\n");
+        if (nfetched) {
+            printf("nanovm: agent CLI binary(s) fetched on host and injected:");
+            for (int i = 0; i < nfetched; i++) printf(" %s", fetched_clis[i]);
+            printf(" (cached in ~/.config/nanovm/agent-cache)\n");
+        }
         if (ca_host)
             printf("nanovm: MITM CA injected into the guest (host proxy will swap tokens on HTTPS to allowlisted APIs)\n");
         else
@@ -647,7 +743,7 @@ int nv_vm_agent_set(const char *name, const char *agents) {
         c.agent[0] = '\0';
         printf("Cleared agent presets on '%s' (guest env + auto-installer removed; CA certs left in place, harmless)\n", name);
     } else {
-        guest_prep_agent(vmdir, rootfs, agents, c.net, c.proxy_port, c.host_ip);
+        guest_prep_agent(vmdir, rootfs, agents, c.net, c.proxy_port, c.host_ip, c.arch);
         if (!debugfs_exists(rootfs, "/etc/profile.d/nanovm-agent.sh")) {
             fprintf(stderr, "nanovm: agent injection did not land in '%s' — agent= left unchanged\n", name);
             return 1;
@@ -795,7 +891,7 @@ int nv_vm_create(const char *name, const char *image, const NvRunOpts *opts) {
     if (strcmp(c.net, "vsock") == 0)
         guest_prep_vsock(vmdir, dstroot, c.proxy_port);
     if (*c.agent)
-        guest_prep_agent(vmdir, dstroot, c.agent, c.net, c.proxy_port, c.host_ip);
+        guest_prep_agent(vmdir, dstroot, c.agent, c.net, c.proxy_port, c.host_ip, c.arch);
     /* Rewrite paths to this VM's own copies where applicable. */
     snprintf(c.name, sizeof(c.name), "%s", name);
     snprintf(c.image, sizeof(c.image), "%s", image);

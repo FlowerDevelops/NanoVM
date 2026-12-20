@@ -22,6 +22,9 @@ typedef struct {
     const NvAgentEnv *envs;     /* NULL-terminated by env==NULL */
     const char *cli;            /* guest command name, e.g. "claude" */
     const char *install;        /* shell snippet (guest, as root) that installs the CLI */
+    const char *fetch_url;      /* official installer URL fetched ON THE HOST at
+                                   create/agent-set and injected as a binary;
+                                   NULL for npm-based agents (guest installs) */
 } NvAgentPreset;
 
 /* A proxy-only preset (common dev sites, no tokens). */

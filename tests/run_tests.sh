@@ -18,6 +18,7 @@ TMP=$(mktemp -d)
 trap 'kill %1 %2 2>/dev/null; rm -rf "$TMP"' EXIT INT TERM
 export NANOVM_HOME="$TMP/home"
 export NANOVM_CONFIG="$TMP/config"
+export NANOVM_SKIP_AGENT_FETCH=1   # suite must not download real agent binaries
 mkdir -p "$NANOVM_HOME" "$NANOVM_CONFIG" "$TMP/work"
 
 run() { "$BIN" "$@"; }
@@ -380,6 +381,8 @@ OUT=$(sh "$ROOT/scripts/install.sh" --dry-run --system 2>&1)
 check "install.sh --system dry-run targets /usr/local" "echo \"\$OUT\" | grep -q 'PREFIX=/usr/local'"
 OUT=$(sh "$ROOT/scripts/install-firecracker.sh" --help 2>&1); rc=$?
 check "install-firecracker.sh --help" "[ $rc -eq 0 ] && echo \"\$OUT\" | grep -q 'prefix'"
+OUT=$(sh "$ROOT/scripts/fetch-agent-cli.sh" 2>&1); rc=$?
+check "fetch-agent-cli.sh usage errors cleanly" "[ $rc -ne 0 ] && echo \"\$OUT\" | grep -qi 'usage'"
 BEFORE_VER=$(cat "$ROOT/VERSION")
 OUT=$(sh "$ROOT/scripts/publish-release.sh" 9.9.9 --dry-run 2>&1); rc=$?
 AFTER_VER=$(cat "$ROOT/VERSION")

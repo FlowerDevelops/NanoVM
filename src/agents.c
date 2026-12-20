@@ -98,25 +98,28 @@ static const NvAgentPreset agents[] = {
       "Anthropic API used by Claude Code / Claude API clients",
       claude_domains, claude_envs, "claude",
       "curl -fsSL https://claude.ai/install.sh -o /tmp/nanovm-claude-install.sh && bash /tmp/nanovm-claude-install.sh\n"
-      "[ -x \"$HOME/.local/bin/claude\" ] && ln -sf \"$HOME/.local/bin/claude\" /usr/local/bin/claude" },
+      "[ -x \"$HOME/.local/bin/claude\" ] && ln -sf \"$HOME/.local/bin/claude\" /usr/local/bin/claude",
+      "https://claude.ai/install.sh" },
     { "codex", "Codex (OpenAI)",
       "OpenAI API + ChatGPT backend used by Muse",
       codex_domains, openai_envs, "codex",
       "curl -fsSL https://chatgpt.com/codex/install.sh -o /tmp/nanovm-codex-install.sh && bash /tmp/nanovm-codex-install.sh\n"
-      "[ -x \"$HOME/.local/bin/codex\" ] && ln -sf \"$HOME/.local/bin/codex\" /usr/local/bin/codex" },
+      "[ -x \"$HOME/.local/bin/codex\" ] && ln -sf \"$HOME/.local/bin/codex\" /usr/local/bin/codex",
+      "https://chatgpt.com/codex/install.sh" },
     { "opencode", "OpenCode (multi-provider)",
       "OpenCode with Anthropic/OpenAI/Google/xAI/Groq/DeepSeek/Mistral/OpenRouter keys",
       opencode_domains, opencode_envs, "opencode",
       "curl -fsSL https://opencode.ai/install -o /tmp/nanovm-opencode-install.sh && bash /tmp/nanovm-opencode-install.sh\n"
-      "[ -x \"$HOME/.local/bin/opencode\" ] && ln -sf \"$HOME/.local/bin/opencode\" /usr/local/bin/opencode" },
+      "[ -x \"$HOME/.local/bin/opencode\" ] && ln -sf \"$HOME/.local/bin/opencode\" /usr/local/bin/opencode",
+      "https://opencode.ai/install" },
     { "gemini", "Gemini CLI (Google)",
       "Google AI Studio / Gemini API used by gemini-cli",
       gemini_domains, gemini_envs, "gemini",
-      "ensure_node && npm install -g @google/gemini-cli" },
+      "ensure_node && npm install -g @google/gemini-cli", NULL },
     { "copilot", "GitHub Copilot",
       "GitHub Copilot proxy endpoints",
       copilot_domains, copilot_envs, "copilot",
-      "ensure_node && npm install -g @github/copilot-cli" },
+      "ensure_node && npm install -g @github/copilot-cli", NULL },
 };
 static const int n_agents = (int)(sizeof(agents) / sizeof(agents[0]));
 

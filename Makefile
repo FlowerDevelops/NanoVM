@@ -56,6 +56,8 @@ install: all
 	install -m 0755 nanovm "$(DESTDIR)$(PREFIX)/bin/nanovm"
 	install -m 0755 guest/nanovm-bridge "$(DESTDIR)$(PREFIX)/bin/nanovm-bridge"
 	install -m 0755 guest/nanovm-share "$(DESTDIR)$(PREFIX)/bin/nanovm-share"
+	mkdir -p "$(DESTDIR)$(PREFIX)/share/nanovm/scripts"
+	install -m 0755 scripts/fetch-agent-cli.sh "$(DESTDIR)$(PREFIX)/share/nanovm/scripts/fetch-agent-cli.sh"
 	@echo "Installed to $(DESTDIR)$(PREFIX)/bin/nanovm (+ guest bridge/share agents)"
 
 # Remove the installed binaries only. VM/image/config data is KEPT
@@ -63,7 +65,8 @@ install: all
 # Erase data too with: make purge   (or: nanovm wipe --all --yes)
 uninstall:
 	rm -f "$(DESTDIR)$(PREFIX)/bin/nanovm" "$(DESTDIR)$(PREFIX)/bin/nanovm-bridge" \
-	      "$(DESTDIR)$(PREFIX)/bin/nanovm-share"
+	      "$(DESTDIR)$(PREFIX)/bin/nanovm-share" \
+	      "$(DESTDIR)$(PREFIX)/share/nanovm/scripts/fetch-agent-cli.sh"
 	@echo "Uninstalled NanoVM binaries from $(DESTDIR)$(PREFIX)/bin"
 	@echo "Data kept in $${NANOVM_HOME:-$$HOME/.local/share/nanovm} and $${NANOVM_CONFIG:-$$HOME/.config/nanovm}"
 	@echo "Erase it with: make purge   (or: nanovm wipe --all --yes, before uninstalling)"

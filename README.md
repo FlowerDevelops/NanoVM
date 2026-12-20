@@ -19,7 +19,7 @@ nanovm run -i --name demo ubuntu-fc     # boots in well under a second
 Verified end-to-end on this machine: Firecracker 1.12.1 + NanoVM booting
 Ubuntu 22.04 (Firecracker CI kernel + ext4 rootfs) to a serial root shell,
 interactive console commands, snapshot → stop → in-place restore → resumed VM,
-clone, and the proxy token-swap + MITM tests in `tests/run_tests.sh` (90 checks).
+clone, and the proxy token-swap + MITM tests in `tests/run_tests.sh` (91 checks).
 
 ## Design
 
@@ -262,9 +262,15 @@ Inside the guest, `ANTHROPIC_API_KEY=nv-fake-anthropic-key` (etc.) is
 already exported via `/etc/profile.d/nanovm-agent.sh`; the proxy swaps
 it for the real key in `secrets.conf` on the way out — for plain HTTP
 headers *and* inside HTTPS when `mitm=on` (preset apply enables it).
-The agent CLIs themselves **auto-install inside the guest on first boot**
-via their official installers (systemd `nanovm-agent-install`; needs
-`--net vsock`/tap networking; logs: `journalctl -u nanovm-agent-install`).
+The agent CLIs themselves are installed for you: binary agents
+(Claude Code, Codex, OpenCode) are **fetched on the host at create /
+`agent set` time and injected into the guest disk** (cached in
+`~/.config/nanovm/agent-cache/`, so the guest downloads nothing); npm
+agents (Gemini, Copilot) and any fetch failure fall back to an
+in-guest first-boot installer via systemd `nanovm-agent-install`
+(needs `--net vsock`/tap networking; logs:
+`journalctl -u nanovm-agent-install`). Interactive starts wait until
+the CLIs are actually present before handing you the shell.
 `--agent` takes a comma list (repeatable flag too) and is recorded in
 `vm.conf` — **per VM**: each VM gets exactly its own agents' env inside
 its disk (shorthand: `nanovm create --name claudecode claude` uses
@@ -401,7 +407,7 @@ pre-restore disk is kept as a backup until the load succeeds.
 make            # cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror …
 make install    # PREFIX=~/.local → ~/.local/bin/nanovm (DESTDIR= staging supported)
 make uninstall  # remove those binaries only; data/VMs kept (make purge = + erase all data)
-make test       # tests/run_tests.sh — 90 checks, no KVM/Firecracker needed
+make test       # tests/run_tests.sh — 91 checks, no KVM/Firecracker needed
                 # (needs python3 + curl for the proxy tests)
 ```
 
