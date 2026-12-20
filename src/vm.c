@@ -406,6 +406,33 @@ static void guest_prep_vsock(const char *vmdir, const char *rootfs_path, int pro
     free(out);
 }
 
+/* Grow a VM rootfs (sparse truncate + offline resize2fs) so agent CLI
+ * binaries actually fit: the stock ubuntu-fc image is 300MB total and
+ * Claude Code alone is a ~310MB binary — injecting/installing it there
+ * truncates the binary and it segfaults on launch. */
+static void grow_rootfs_for_agents(const char *rootfs_path, long long fetched_bytes) {
+    struct stat st;
+    if (stat(rootfs_path, &st) != 0) return;
+    long long want = (long long)st.st_size + fetched_bytes + (512LL * 1024 * 1024);
+    want = (want + 1048575) & ~1048575LL; /* round up to 1MiB */
+    if (want <= (long long)st.st_size) return;
+    printf("nanovm: growing guest rootfs %lld -> %lld bytes for agent CLIs...\n",
+           (long long)st.st_size, want);
+    if (truncate(rootfs_path, (off_t)want) != 0) {
+        fprintf(stderr, "nanovm: warning: could not extend %s (%s); agent binaries may not fit\n",
+                rootfs_path, strerror(errno));
+        return;
+    }
+    char *argv[] = { "resize2fs", (char *)rootfs_path, NULL };
+    char *out = NULL;
+    int rc = run_capture(argv, &out);
+    if (rc != 0)
+        fprintf(stderr,
+                "nanovm: warning: resize2fs failed (install e2fsprogs):\n%s\n",
+                out ? out : "(no output)");
+    free(out);
+}
+
 /* Locate scripts/fetch-agent-cli.sh (host-side binary fetcher):
  * $NANOVM_FETCH_AGENT_SCRIPT, then next to the executable in repo
  * layout (<root>/scripts/...) and installed layout
@@ -561,6 +588,7 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
     char fetched_clis[8][64];
     char fetched_paths[8][1024];
     int nfetched = 0;
+    long long fetched_total = 0;
     if (!getenv("NANOVM_SKIP_AGENT_FETCH")) {
         char *acopy = nv_xstrdup(agent_list);
         char *asave = NULL;
@@ -592,6 +620,8 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
             snprintf(binpath, sizeof(binpath), "%s/%s", cachedir, a->cli);
             free(helper);
             if (frc == 0 && access(binpath, X_OK) == 0) {
+                struct stat bst;
+                if (stat(binpath, &bst) == 0) fetched_total += (long long)bst.st_size;
                 snprintf(fetched_clis[nfetched], sizeof(fetched_clis[0]), "%s", a->cli);
                 snprintf(fetched_paths[nfetched], sizeof(fetched_paths[0]), "%s", binpath);
                 nfetched++;
@@ -662,6 +692,7 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
             strncat(cmds, "sif /etc/ssl/certs/ca-certificates.crt mode 0100644\n", sizeof(cmds) - strlen(cmds) - 1);
         }
     }
+    grow_rootfs_for_agents(rootfs_path, fetched_total);
     nv_write_file(cmdpath, cmds);
     char *out = NULL;
     char *argv[] = { "debugfs", "-w", "-f", cmdpath, (char *)rootfs_path, NULL };
@@ -688,6 +719,32 @@ static void guest_prep_agent(const char *vmdir, const char *rootfs_path, const c
         unlink(checkpath);
         if (!ok)
             fprintf(stderr, "nanovm: warning: MITM CA file did not land in the guest (/etc/ssl/nanovm-ca.crt)\n");
+    }
+    if (ok) {
+        /* Injected binaries must be byte-complete: a truncated write
+         * (rootfs full) segfaults on launch instead of failing loudly. */
+        for (int i = 0; i < nfetched && ok; i++) {
+            struct stat bst;
+            if (stat(fetched_paths[i], &bst) != 0) continue;
+            char cmd[1400], gpath[1400];
+            snprintf(gpath, sizeof(gpath), "/usr/local/bin/%s", fetched_clis[i]);
+            snprintf(cmd, sizeof(cmd), "stat %s", gpath);
+            char *argv3[] = { "debugfs", "-R", cmd, (char *)rootfs_path, NULL };
+            char *out3 = NULL;
+            (void)run_capture(argv3, &out3);
+            long long gsize = -1;
+            if (out3) {
+                char *sp = strstr(out3, " Size:");
+                if (sp) gsize = strtoll(sp + 6, NULL, 10);
+            }
+            free(out3);
+            if (gsize != (long long)bst.st_size) {
+                fprintf(stderr,
+                        "nanovm: warning: injected %s is truncated in the guest (%lld of %lld bytes) — rootfs too small?\n",
+                        fetched_clis[i], gsize, (long long)bst.st_size);
+                ok = 0;
+            }
+        }
     }
     if (ok) {
         printf("nanovm: agent preset(s) injected (%s): fake-token env in /etc/profile.d/nanovm-agent.sh\n",

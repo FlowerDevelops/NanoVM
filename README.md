@@ -270,7 +270,10 @@ agents (Gemini, Copilot) and any fetch failure fall back to an
 in-guest first-boot installer via systemd `nanovm-agent-install`
 (needs `--net vsock`/tap networking; logs:
 `journalctl -u nanovm-agent-install`). Interactive starts wait until
-the CLIs are actually present before handing you the shell.
+the CLIs are actually present before handing you the shell. Agent VMs’
+rootfs is grown (sparse) by the binary sizes + 512 MB at prep time —
+the stock 300 MB image cannot fit a ~310 MB CLI binary, which would
+otherwise land truncated and segfault.
 `--agent` takes a comma list (repeatable flag too) and is recorded in
 `vm.conf` — **per VM**: each VM gets exactly its own agents' env inside
 its disk (shorthand: `nanovm create --name claudecode claude` uses
