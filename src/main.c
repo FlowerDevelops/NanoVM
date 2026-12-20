@@ -47,7 +47,7 @@ static void usage(FILE *out) {
 "                                       shorthand for ubuntu-fc (or your only image) + that --agent.\n"
 "  create [--name NAME] ... <image>     create without starting (prints the name)\n"
 "  start [-i] <vm> | stop <vm> | restart <vm> | kill <vm>\n"
-"  ps [-a|--all]                        list VMs (running only, or all with -a)\n"
+"  ps [-a|--all] [-q|--format table|json]   list VMs (running only, or all with -a)\n"
 "  rm [-f|--force] [--wipe] <vm>        delete a VM + its disk copy (--wipe = overwrite-then-delete)\n"
 "  wipe [-f] <vm> | wipe --vms | wipe --all [--yes]\n"
 "                                       secure-erase a VM / all VMs / ALL NanoVM data\n"
@@ -57,7 +57,7 @@ static void usage(FILE *out) {
 "                                       (Repo build: `make uninstall` / scripts/uninstall.sh.)\n"
 "  clone <vm> <new-name>                copy a stopped VM (disk included)\n"
 "  inspect <vm|image>                   show config + state\n"
-"  logs [-f|--follow] <vm>              serial log\n"
+"  logs [-f|--follow] [--tail N] <vm>   serial log (last N lines with --tail)\n"
 "  console <vm>                         follow serial log of a running VM (READ-ONLY; q leaves)\n"
 "  ssh <vm> [-- <cmd>...]               ssh to guest_ip (needs net + guest_ip in preset);\n"
 "                                       with --, run <cmd> in the guest and return its exit code\n"
@@ -121,6 +121,7 @@ static const char *first_positional(int argc, char **argv, int from) {
         if (a[0] == '-' && a[1] != '\0') {
             if (strcmp(a, "--name") == 0 || strcmp(a, "--cpus") == 0 ||
                 strcmp(a, "--memory") == 0 || strcmp(a, "--net") == 0 ||
+                strcmp(a, "--format") == 0 || strcmp(a, "--tail") == 0 ||
                 strcmp(a, "--agent") == 0 ||
                 strcmp(a, "--tap") == 0 || strncmp(a, "--memory=", 9) == 0 ||
                 strncmp(a, "--cpus=", 7) == 0 || strncmp(a, "--name=", 7) == 0 ||
@@ -945,7 +946,23 @@ int main(int argc, char **argv) {
         return nv_vm_restart(n);
     }
     if (arg_is(cmd, "ps")) {
-        return nv_vm_ps(has_flag(argc, argv, "-a", "--all"));
+        int fmt = 0;
+        if (has_flag(argc, argv, "-q", "--quiet")) fmt = 1;
+        char fval[32];
+        flag_value(argc, argv, "--format", fval, sizeof(fval));
+        if (*fval) {
+            if (!strcmp(fval, "json")) fmt = 2;
+            else if (!strcmp(fval, "table")) fmt = 0;
+            else {
+                fprintf(stderr, "nanovm: ps: unknown --format '%s' (table|json)\n", fval);
+                return 2;
+            }
+        }
+        if (first_positional(argc, argv, 2)) {
+            fprintf(stderr, "nanovm: ps: unexpected argument '%s'\n", first_positional(argc, argv, 2));
+            return 2;
+        }
+        return nv_vm_ps(has_flag(argc, argv, "-a", "--all"), fmt);
     }
     if (arg_is(cmd, "rm")) {
         const char *n = first_positional(argc, argv, 2);
@@ -977,7 +994,18 @@ int main(int argc, char **argv) {
         const char *n = first_positional(argc, argv, 2);
         if (!n) { fprintf(stderr, "usage: nanovm logs [-f] <vm>\n"); return 2; }
         if (reject_extra("logs", second_positional(argc, argv, 2))) return 2;
-        return nv_vm_logs(n, has_flag(argc, argv, "-f", "--follow"));
+        char tval[32];
+        flag_value(argc, argv, "--tail", tval, sizeof(tval));
+        long tail_lines = 0;
+        if (*tval) {
+            char *endp = NULL;
+            tail_lines = strtol(tval, &endp, 10);
+            if (!endp || *endp || tail_lines < 0) {
+                fprintf(stderr, "nanovm: logs: bad --tail value '%s'\n", tval);
+                return 2;
+            }
+        }
+        return nv_vm_logs(n, has_flag(argc, argv, "-f", "--follow"), (int)tail_lines);
     }
     if (arg_is(cmd, "console") || arg_is(cmd, "attach")) {
         const char *n = first_positional(argc, argv, 2);

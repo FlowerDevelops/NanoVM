@@ -36,9 +36,9 @@ int nv_vm_wipe_all_vms(void);
  * so the VM stays runnable after its image is removed. 0 = ok/local. */
 int nv_vm_detach_from_image(const char *name);
 int nv_vm_clone(const char *src, const char *dst);
-int nv_vm_ps(int show_all);
+int nv_vm_ps(int show_all, int format); /* format: 0=table, 1=quiet(names), 2=json */
 int nv_vm_inspect(const char *name);
-int nv_vm_logs(const char *name, int follow);
+int nv_vm_logs(const char *name, int follow, int tail_lines); /* tail_lines<=0: all */
 int nv_vm_console(const char *name); /* follow serial.log, q/Ctrl-C to leave */
 int nv_vm_ssh(const char *name, const char *remote_cmd); /* remote_cmd NULL = interactive */
 int nv_vm_snapshot_create(const char *vm, const char *snap);

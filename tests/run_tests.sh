@@ -45,6 +45,10 @@ OUT=$(run create --name test1 myimg 2>&1)
 check "create prints name" "echo \"\$OUT\" | grep -q '^test1'"
 check "vm.conf + own rootfs copy exist" "[ -f '$NANOVM_HOME/vms/test1/vm.conf' ] && [ -f '$NANOVM_HOME/vms/test1/rootfs.ext4' ]"
 OUT=$(run ps -a 2>&1); check "ps -a shows stopped VM" "echo \"\$OUT\" | grep -q test1"
+OUT=$(run ps -a -q 2>&1); check "ps -q lists names only" "echo \"\$OUT\" | grep -qx test1 && ! echo \"\$OUT\" | grep -q '^NAME'"
+OUT=$(run ps -a --format json 2>&1); check "ps --format json machine-readable" "echo \"\$OUT\" | grep -q '\"name\":\"test1\"' && echo \"\$OUT\" | grep -q '\"state\":\"stopped\"'"
+OUT=$(run ps --format yaml 2>&1); rc=$?
+check "ps --format bogus rejected" "[ $rc -ne 0 ]"
 OUT=$(run inspect test1 2>&1); check "inspect shows image" "echo \"\$OUT\" | grep -q 'image=myimg'"
 OUT=$(run run --dry-run myimg 2>&1)
 check "run --dry-run prints Firecracker plan" "echo \"\$OUT\" | grep -q InstanceStart && echo \"\$OUT\" | grep -q /boot-source"
@@ -138,6 +142,8 @@ OUT=$(run snapshot rm test1 fakesnap 2>&1); rc=$?
 check "snapshot rm erases the snapshot" "[ $rc -eq 0 ] && [ ! -e '$NANOVM_HOME/vms/test1/snapshots/fakesnap' ]"
 
 OUT=$(run snapshot ls test1 2>&1); check "snapshot ls (none)" "echo \"\$OUT\" | grep -qi 'No snapshots'"
+printf 'l1\nl2\nl3\n' > "$NANOVM_HOME/vms/test1/serial.log"
+OUT=$(run logs --tail 2 test1 2>&1); check "logs --tail 2 shows only last 2 lines" "echo \"\$OUT\" | grep -qx l3 && echo \"\$OUT\" | grep -qx l2 && ! echo \"\$OUT\" | grep -qx l1"
 OUT=$(run preset export myimg "$TMP/work/exported" 2>&1); check "preset export (share)" "[ -f '$TMP/work/exported/preset.conf' ]"
 OUT=$(run import "$TMP/work/exported" --name myimg-copy 2>&1); check "re-import exported as other name" "echo \"\$OUT\" | grep -q myimg-copy"
 

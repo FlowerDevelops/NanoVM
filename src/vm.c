@@ -1287,15 +1287,20 @@ static void free_names(char **names, int n) {
     free(names);
 }
 
-int nv_vm_ps(int show_all) {
+int nv_vm_ps(int show_all, int format) {
     char **names = NULL;
     int n = nv_vm_list_names(&names);
     if (n <= 0) {
-        printf("No VMs yet. Create one: nanovm run --name demo <image>\n");
+        if (format == 2) printf("[]\n");
+        else if (format == 0) printf("No VMs yet. Create one: nanovm run --name demo <image>\n");
         free_names(names, n);
         return 0;
     }
-    printf("%-28s %-20s %-10s %-8s %s\n", "NAME", "IMAGE", "STATE", "PID", "CMDLINE/CPU");
+    if (format == 0)
+        printf("%-28s %-20s %-10s %-8s %s\n", "NAME", "IMAGE", "STATE", "PID", "CMDLINE/CPU");
+    else if (format == 2)
+        printf("[\n");
+    int first_row = 1;
     for (int i = 0; i < n; i++) {
         int running = nv_vm_running_pid(names[i]);
         if (!show_all && !running) {
@@ -1305,6 +1310,19 @@ int nv_vm_ps(int show_all) {
         char vmdir[1024];
         if (nv_vm_load(names[i], &c, vmdir, sizeof(vmdir)) != 0) continue;
         if (!show_all && !running) continue;
+        if (format == 1) {
+            printf("%s\n", names[i]);
+            continue;
+        }
+        if (format == 2) {
+            char *en = fc_json_escape(names[i]);
+            char *ei = fc_json_escape(c.image);
+            printf("%s  {\"name\":\"%s\",\"image\":\"%s\",\"state\":\"%s\",\"pid\":%d}",
+                   first_row ? "" : ",\n", en, ei, running ? "running" : "stopped", running);
+            free(en); free(ei);
+            first_row = 0;
+            continue;
+        }
         char cpuinfo[128] = "";
         if (running) {
             char statpath[128];
@@ -1330,6 +1348,7 @@ int nv_vm_ps(int show_all) {
         printf("%-28s %-20s %-10s %-8d %s\n", names[i], c.image,
                running ? "running" : "stopped", running, cpuinfo);
     }
+    if (format == 2) printf(first_row ? "]\n" : "\n]\n");
     free_names(names, n);
     return 0;
 }
@@ -1359,7 +1378,7 @@ int nv_vm_inspect(const char *name) {
     return 0;
 }
 
-int nv_vm_logs(const char *name, int follow) {
+int nv_vm_logs(const char *name, int follow, int tail_lines) {
     char vmdir[1024];
     NvConfig c;
     if (nv_vm_load(name, &c, vmdir, sizeof(vmdir)) != 0) {
@@ -1377,7 +1396,32 @@ int nv_vm_logs(const char *name, int follow) {
     ssize_t n;
     struct stat st;
     off_t pos = 0;
-    if (fstat(fd, &st) == 0) pos = 0;
+    if (tail_lines > 0 && fstat(fd, &st) == 0 && st.st_size > 0) {
+        /* Find the offset where the last tail_lines lines begin by
+         * scanning backwards and counting newlines (a trailing newline
+         * at EOF does not count as an extra empty line). */
+        char lastch = 0;
+        if (pread(fd, &lastch, 1, st.st_size - 1) == 1) {
+            int trailing_nl = (lastch == '\n');
+            long counted = 0;
+            off_t remaining = st.st_size;
+            off_t start = 0;
+            while (remaining > 0 && start == 0) {
+                size_t want = remaining > (off_t)sizeof(buf) ? sizeof(buf) : (size_t)remaining;
+                off_t chunk_start = remaining - (off_t)want;
+                ssize_t got = pread(fd, buf, want, chunk_start);
+                if (got <= 0) break;
+                for (ssize_t i = got - 1; i >= 0; i--) {
+                    if (buf[i] != '\n') continue;
+                    if (trailing_nl) { trailing_nl = 0; continue; }
+                    if (++counted >= tail_lines) { start = chunk_start + i + 1; break; }
+                }
+                remaining = chunk_start;
+            }
+            pos = start;
+            lseek(fd, pos, SEEK_SET);
+        }
+    }
     while ((n = read(fd, buf, sizeof(buf))) > 0) {
         (void)!write(STDOUT_FILENO, buf, (size_t)n);
         pos += n;
