@@ -113,6 +113,32 @@ static void clear_pidfile(const char *vmdir) {
     pid_sock_paths(vmdir, path, sizeof(path), sock, sizeof(sock));
     unlink(path);
     unlink(sock);
+    /* Also clear the vsock UDS: a stale one makes the next
+     * PUT /vsock fail with EADDRINUSE ("Address in use"). */
+    char vsockpath[1024];
+    snprintf(vsockpath, sizeof(vsockpath), "%s/vsock.sock", vmdir);
+    unlink(vsockpath);
+}
+
+/* Wait (briefly) for a just-signalled Firecracker child to actually
+ * exit, escalating to SIGKILL. Without this, rollback paths could
+ * clear the pidfile while the child still held the disk/vsock socket,
+ * orphaning it invisibly. */
+static void reap_or_kill(pid_t pid) {
+    if (pid <= 0) return;
+    for (int i = 0; i < 20; i++) {
+        int st = 0;
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) return;
+        if (r < 0 && errno == ECHILD) {
+            if (!nv_pid_alive(pid)) return;
+            break; /* not our child anymore but alive: fall through to kill */
+        }
+        usleep(100000);
+    }
+    kill(pid, SIGKILL);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) { }
 }
 
 static const char *file_base(const char *p) {
@@ -979,6 +1005,9 @@ int nv_vm_start(const char *name, int interactive, int dry_run) {
     if (nv_vm_detach_from_image(name) == 0)
         (void)nv_vm_load(name, &c, vmdir, sizeof(vmdir));
     clear_pidfile(vmdir);
+    /* Reap a stale per-VM vsock proxy left by a crashed/killed session
+     * (cmdline-verified inside) so its UDS path is free for this boot. */
+    kill_vsock_proxy(vmdir, &c);
     {
         char kpath[1024];
         nv_config_resolve(vmdir, c.kernel, kpath, sizeof(kpath));
@@ -1041,6 +1070,7 @@ int nv_vm_start(const char *name, int interactive, int dry_run) {
             fprintf(stderr, "nanovm: firecracker for '%s' died before API socket appeared; see %s/serial.log\n",
                     name, vmdir);
         kill(fcpid, SIGKILL);
+        reap_or_kill(fcpid);
         if (pty_master >= 0) close(pty_master);
         return 1;
     }
@@ -1053,6 +1083,7 @@ int nv_vm_start(const char *name, int interactive, int dry_run) {
     if (fc_configure_and_start(sockpath, &c, vmdir, rootfs) != 0) {
         fprintf(stderr, "nanovm: failed to configure/start VM '%s'\n", name);
         kill(fcpid, SIGTERM);
+        reap_or_kill(fcpid); /* don't clear pidfile while it may still hold the disk/vsock */
         clear_pidfile(vmdir);
         if (pty_master >= 0) close(pty_master);
         return 1;
@@ -2375,6 +2406,7 @@ int nv_vm_snapshot_restore(const char *vm, const char *snap, const char *as_name
     free(resp);
     if (!ok) {
         kill(fcpid, SIGKILL);
+        reap_or_kill(fcpid);
         clear_pidfile(dstdir);
         if (have_backup && nv_copy_file(backup, droot) == 0) {
             fprintf(stderr, "nanovm: restore failed; the VM's previous disk was put back\n");

@@ -260,6 +260,15 @@ int fc_launch(const char *vmname, const char *vmdir, const char *sockpath,
               int interactive, pid_t *pid_out, int *pty_master_out) {
     char *fcbin = nv_firecracker_path();
     unlink(sockpath);
+    /* A previous session killed/crashed can leave the vsock UDS behind;
+     * Firecracker then fails PUT /vsock with EADDRINUSE. The old owner
+     * is gone by the time we launch (callers check running-state and
+     * reap stale proxies), so clear the stale socket path up front. */
+    {
+        char vsockpath[1024];
+        snprintf(vsockpath, sizeof(vsockpath), "%s/vsock.sock", vmdir);
+        unlink(vsockpath);
+    }
 
     int pty_master = -1, pty_slave = -1;
     if (interactive) {
