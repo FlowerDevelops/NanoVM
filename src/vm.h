@@ -40,7 +40,7 @@ int nv_vm_ps(int show_all);
 int nv_vm_inspect(const char *name);
 int nv_vm_logs(const char *name, int follow);
 int nv_vm_console(const char *name); /* follow serial.log, q/Ctrl-C to leave */
-int nv_vm_ssh(const char *name);
+int nv_vm_ssh(const char *name, const char *remote_cmd); /* remote_cmd NULL = interactive */
 int nv_vm_snapshot_create(const char *vm, const char *snap);
 int nv_vm_snapshot_list(const char *vm);
 int nv_vm_snapshot_restore(const char *vm, const char *snap, const char *as_name);

@@ -81,6 +81,22 @@ OUT=$(run agent set agentvm bogus-agent 2>&1); rc=$?
 check "agent set bogus preset rejected" "[ $rc -ne 0 ]"
 OUT=$(run agent set nosuchvm claude-code 2>&1); rc=$?
 check "agent set missing VM rejected" "[ $rc -ne 0 ] && echo \"\$OUT\" | grep -qi 'no such VM'"
+OUT=$(run create --name defnetvm --agent codex myimg 2>&1); rc=$?
+check "--agent without --net defaults to vsock" "[ $rc -eq 0 ] && grep -q '^net=vsock' '$NANOVM_HOME/vms/defnetvm/vm.conf'"
+OUT=$(run create --name fakevm myimg >/dev/null 2>&1)
+python3 -c 'import os,sys; os.execv(sys.argv[2], ["firecracker", sys.argv[1], "30"])' "$NANOVM_HOME/vms/fakevm/fc.sock" "$(command -v sleep)" & FAKEPID=$!
+printf '%s\n' "$FAKEPID" > "$NANOVM_HOME/vms/fakevm/fc.pid"
+: > "$NANOVM_HOME/vms/fakevm/fc.sock"
+OUT=$(run start fakevm 2>&1); rc=$?
+check "start on running VM is idempotent no-op" "[ $rc -eq 0 ] && echo \"\$OUT\" | grep -qi 'already running'"
+check "idempotent start did not kill the process" "kill -0 $FAKEPID 2>/dev/null"
+kill "$FAKEPID" 2>/dev/null; wait "$FAKEPID" 2>/dev/null
+OUT=$(run rm fakevm >/dev/null 2>&1)
+OUT=$(run create --name sshvm myimg >/dev/null 2>&1)
+OUT=$(run ssh sshvm -- echo hi 2>&1); rc=$?
+check "ssh -- cmd parses and reaches guest_ip check" "[ $rc -ne 0 ] && echo \"\$OUT\" | grep -qi 'guest_ip'"
+OUT=$(run ssh nosuchvm -- echo hi 2>&1); rc=$?
+check "ssh -- cmd on missing VM fails cleanly" "[ $rc -ne 0 ] && echo \"\$OUT\" | grep -qi 'no such VM'"
 OUT=$(run run myimg apt-get-update 2>&1); rc=$?
 check "run with trailing guest command rejected loudly (no exec yet)" "[ $rc -ne 0 ] && echo \"\$OUT\" | grep -qi 'unexpected argument'"
 OUT=$(run cp test1 whatever 2>&1); rc=$?

@@ -666,7 +666,20 @@ int nv_vm_create(const char *name, const char *image, const NvRunOpts *opts) {
     char *iconf = nv_path_join(idir, "preset.conf");
     NvConfig c;
     if (nv_config_parse_file(iconf, &c) != 0) {
-        fprintf(stderr, "nanovm: no such image '%s' (see `nanovm images`)\n", image);
+        char **avail = NULL;
+        int navail = nv_preset_list_names(&avail);
+        char list[512] = "";
+        if (navail == 0) {
+            snprintf(list, sizeof(list), "%s", "none yet — import one: nanovm import <folder>");
+        } else {
+            for (int i = 0; i < navail; i++) {
+                if (i) strncat(list, ", ", sizeof(list) - strlen(list) - 1);
+                strncat(list, avail[i], sizeof(list) - strlen(list) - 1);
+                free(avail[i]);
+            }
+        }
+        free(avail);
+        fprintf(stderr, "nanovm: no such image '%s' (available: %s)\n", image, list);
         free(iconf); free(idir);
         return 1;
     }
@@ -799,9 +812,14 @@ int nv_vm_start(const char *name, int interactive, int dry_run) {
     }
     if (dry_run) { print_dry_run(&c, vmdir); return 0; }
     if (nv_vm_running_pid(name)) {
-        fprintf(stderr, "nanovm: VM '%s' is already running (pid %d)\n",
-                name, nv_vm_running_pid(name));
-        return 1;
+        if (interactive) {
+            fprintf(stderr, "nanovm: VM '%s' is already running (pid %d); use `nanovm console %s` to watch its log\n",
+                    name, nv_vm_running_pid(name), name);
+            return 1;
+        }
+        /* Docker-like idempotency: starting a running VM is a no-op. */
+        printf("VM '%s' is already running (pid %d)\n", name, nv_vm_running_pid(name));
+        return 0;
     }
     /* Permanence self-heal (VMs created before per-VM kernel copies):
      * localize kernel/initrd into the VM dir while the image still
@@ -1323,7 +1341,7 @@ int nv_vm_console(const char *name) {
     return 0;
 }
 
-int nv_vm_ssh(const char *name) {
+int nv_vm_ssh(const char *name, const char *remote_cmd) {
     NvConfig c;
     char vmdir[1024];
     if (nv_vm_load(name, &c, vmdir, sizeof(vmdir)) != 0) {
@@ -1346,8 +1364,13 @@ int nv_vm_ssh(const char *name) {
     printf("nanovm: ssh %s@%s -p %s\n", user, c.guest_ip, portbuf);
     pid_t pid = fork();
     if (pid == 0) {
-        execlp("ssh", "ssh", "-p", portbuf, "-o", "StrictHostKeyChecking=accept-new",
-               "-l", user, c.guest_ip, (char *)NULL);
+        if (remote_cmd && *remote_cmd) {
+            execlp("ssh", "ssh", "-p", portbuf, "-o", "StrictHostKeyChecking=accept-new",
+                   "-l", user, c.guest_ip, remote_cmd, (char *)NULL);
+        } else {
+            execlp("ssh", "ssh", "-p", portbuf, "-o", "StrictHostKeyChecking=accept-new",
+                   "-l", user, c.guest_ip, (char *)NULL);
+        }
         _exit(127);
     }
     int st = 0;

@@ -41,7 +41,7 @@ static void usage(FILE *out) {
 "VMs  (Docker words, MicroVM meaning)\n"
 "  run [--name NAME] [--cpus N] [--memory MB] [--net none|proxy|tap|vsock] [--tap IF]\n"
 "      [--agent claude-code,codex,...] [--dry-run] [-d|--detach] [-i|--interactive] <image>\n"
-"                                       create + start. Default: detached.\n"
+"                                       create + start. Default: detached (interactive on a terminal).\n"
 "                                       -i attaches a writable serial console (Ctrl-C stops).\n"
 "                                       <image> may also be an agent name (claude, codex, ...):\n"
 "                                       shorthand for ubuntu-fc (or your only image) + that --agent.\n"
@@ -59,7 +59,8 @@ static void usage(FILE *out) {
 "  inspect <vm|image>                   show config + state\n"
 "  logs [-f|--follow] <vm>              serial log\n"
 "  console <vm>                         follow serial log of a running VM (READ-ONLY; q leaves)\n"
-"  ssh <vm>                             ssh to guest_ip (needs net + guest_ip in preset)\n"
+"  ssh <vm> [-- <cmd>...]               ssh to guest_ip (needs net + guest_ip in preset);\n"
+"                                       with --, run <cmd> in the guest and return its exit code\n"
 "  share push <vm> <local-or-dir> <guest-dir>\n"
 "  share pull <vm> <guest-path> <local-or-dir>\n"
 "  share ls <vm> [guest-dir]            on-demand file sharing (vsock VMs only;\n"
@@ -576,6 +577,11 @@ static int cmd_run_create(int argc, char **argv, int is_create) {
         fprintf(stderr, "nanovm run: -i and -d conflict\n");
         return 2;
     }
+    /* On a real terminal `run` attaches like Docker does; in pipes/CI it
+     * stays detached (scriptable, stdin EOF can't hang the pump). */
+    if (!is_create && !interactive && !detach && !opts.dry_run &&
+        isatty(STDIN_FILENO) && isatty(STDOUT_FILENO))
+        interactive = 1;
     char name[128] = "";
     if (*namebuf) {
         snprintf(name, sizeof(name), "%s", namebuf);
@@ -640,13 +646,32 @@ static int cmd_run_create(int argc, char **argv, int is_create) {
             }
         }
     }
+    /* Agents need network: --agent with no explicit --net defaults to
+     * vsock instead of silently booting an offline net=none VM. */
+    if (*opts.agent && !*opts.net && !has_flag(argc, argv, "--net", NULL)) {
+        snprintf(opts.net, sizeof(opts.net), "%s", "vsock");
+        fprintf(stderr, "nanovm: --agent given without --net: defaulting to net=vsock\n");
+    }
     if (opts.dry_run) {
         /* Dry run: validate against the image without enabling the VM. */
         char *idir = nv_image_dir(image);
         char *iconf = nv_path_join(idir, "preset.conf");
         NvConfig c;
         if (nv_config_parse_file(iconf, &c) != 0) {
-            fprintf(stderr, "nanovm: no such image '%s' (see `nanovm images`)\n", image);
+            char **avail = NULL;
+            int navail = nv_preset_list_names(&avail);
+            char list[512] = "";
+            if (navail == 0) {
+                snprintf(list, sizeof(list), "%s", "none yet — import one: nanovm import <folder>");
+            } else {
+                for (int i = 0; i < navail; i++) {
+                    if (i) strncat(list, ", ", sizeof(list) - strlen(list) - 1);
+                    strncat(list, avail[i], sizeof(list) - strlen(list) - 1);
+                    free(avail[i]);
+                }
+            }
+            free(avail);
+            fprintf(stderr, "nanovm: no such image '%s' (available: %s)\n", image, list);
             free(iconf); free(idir);
             return 1;
         }
@@ -959,10 +984,29 @@ int main(int argc, char **argv) {
         return nv_vm_console(n);
     }
     if (arg_is(cmd, "ssh")) {
+        int sep = -1;
+        for (int i = 2; i < argc; i++)
+            if (strcmp(argv[i], "--") == 0) { sep = i; break; }
+        if (sep > 0) {
+            if (sep < 3 || argv[sep - 1][0] == '-') {
+                fprintf(stderr, "usage: nanovm ssh <vm> [-- <cmd>...]\n");
+                return 2;
+            }
+            if (sep + 1 >= argc) {
+                fprintf(stderr, "nanovm: ssh: missing command after --\n");
+                return 2;
+            }
+            char cmdbuf[2048] = "";
+            for (int i = sep + 1; i < argc; i++) {
+                if (i > sep + 1) strncat(cmdbuf, " ", sizeof(cmdbuf) - strlen(cmdbuf) - 1);
+                strncat(cmdbuf, argv[i], sizeof(cmdbuf) - strlen(cmdbuf) - 1);
+            }
+            return nv_vm_ssh(argv[sep - 1], cmdbuf);
+        }
         const char *n = first_positional(argc, argv, 2);
-        if (!n) { fprintf(stderr, "usage: nanovm ssh <vm>\n"); return 2; }
+        if (!n) { fprintf(stderr, "usage: nanovm ssh <vm> [-- <cmd>...]\n"); return 2; }
         if (reject_extra("ssh", second_positional(argc, argv, 2))) return 2;
-        return nv_vm_ssh(n);
+        return nv_vm_ssh(n, NULL);
     }
     if (arg_is(cmd, "share")) {
         if (argc < 4) {
