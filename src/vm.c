@@ -813,6 +813,10 @@ int nv_vm_agent_set(const char *name, const char *agents) {
         }
         snprintf(c.agent, sizeof(c.agent), "%s", agents);
         printf("VM '%s' agents := %s\n", name, agents);
+        if (c.memory_mb < 4096) {
+            c.memory_mb = 4096;
+            printf("note: bumped memory_mb to 4096 for agent runtime headroom (Bun/JSC)\n");
+        }
     }
     char *conf = nv_path_join(vmdir, "vm.conf");
     int rc = nv_config_write_file(conf, &c);

@@ -655,6 +655,12 @@ static int cmd_run_create(int argc, char **argv, int is_create) {
         snprintf(opts.net, sizeof(opts.net), "%s", "vsock");
         fprintf(stderr, "nanovm: --agent given without --net: defaulting to net=vsock\n");
     }
+    /* Agent runtimes (Bun/JSC) reserve multi-GB virtual space and can
+     * fault at startup in a 1GiB guest; default agent VMs to 4GiB. */
+    if (*opts.agent && !opts.memory_mb) {
+        opts.memory_mb = 4096;
+        fprintf(stderr, "nanovm: --agent given without --memory: defaulting to 4096MiB\n");
+    }
     /* Agent VMs get their host proxy set up automatically (allowlist +
      * secret placeholders + mitm=on); dry-run stays side-effect free. */
     if (*opts.agent && !opts.dry_run)

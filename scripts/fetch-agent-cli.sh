@@ -18,9 +18,10 @@ WANT_ARCH=${3:-}
 
 PIN=""
 case "$AGENT" in
-  # >=2.1.246 (Bun 1.4.1+) segfaults at startup on older glibc (<=2.35,
-  # e.g. Ubuntu 22.04 guests); 2.1.245 is the last known-good there.
-  # Override with NANOVM_CLAUDE_VERSION=latest (or a specific version).
+  # Claude: use the MUSL build (fully static — no glibc allocator
+  # interposition, the crash class behind Bun>=1.4.1 startup segfaults
+  # on glibc<=2.35 guests) at pinned version 2.1.245 (last known-good
+  # there). Override with NANOVM_CLAUDE_VERSION=latest|<version>.
   claude-code) CLI=claude;   URL=https://claude.ai/install.sh; PIN=${NANOVM_CLAUDE_VERSION:-2.1.245} ;;
   codex)       CLI=codex;    URL=https://chatgpt.com/codex/install.sh ;;
   opencode)    CLI=opencode; URL=https://opencode.ai/install ;;

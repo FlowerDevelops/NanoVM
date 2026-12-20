@@ -99,9 +99,10 @@ static const NvAgentPreset agents[] = {
       claude_domains, claude_envs, "claude",
       /* Direct pinned-binary download (NOT the vendor installer): >=2.1.246
        * (Bun 1.4.1+) segfaults at startup on older glibc (2.35 in the guest);
-       * 2.1.245 is the last known-good. Host fetch honours
-       * NANOVM_CLAUDE_VERSION; guest fallback downloads the same pin.
-       * The --version smoke test makes a bad binary fail the install. */
+       * 2.1.245 is the last known-good. (The musl build was tried and
+       * reverted: it needs /lib/ld-musl-*.so.1, absent on glibc guests.)
+       * Host fetch honours NANOVM_CLAUDE_VERSION; guest fallback downloads
+       * the same pin. --version smoke-tests it. */
       "arch=$(uname -m); case \"$arch\" in x86_64) plat=linux-x64;; aarch64) plat=linux-arm64;; *) echo \"unsupported arch $arch\" >&2; exit 1;; esac\n"
       "curl -fsSL https://downloads.claude.ai/claude-code-releases/2.1.245/$plat/claude -o /usr/local/bin/claude && chmod +x /usr/local/bin/claude && /usr/local/bin/claude --version >/dev/null",
       "https://claude.ai/install.sh" },
